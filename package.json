@@ -1,0 +1,19 @@
+{
+  "name": "pomelo-plugin-template",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Pomelo 插件格式 v1 模板项目",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:kugou": "node scripts/build.mjs kugou",
+    "test": "node --test test/plugin.test.mjs",
+    "test:kugou": "node scripts/build.mjs kugou && node --test test/kugou.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
+  },
+  "pm": {
+    "apiVersion": 1
+  }
+}

@@ -1,0 +1,301 @@
+// Pomelo 插件格式 v1 类型定义。
+// 规范来源：docs/plugin-format.md
+
+export type Track = {
+  id: string;
+  title: string;
+  artists: string[];
+  album?: string;
+  /** 单位：秒 */
+  duration?: number;
+  cover?: string;
+  /** 音源 key；缺省 = 主源；多源插件必须逐曲目填写 */
+  source?: string;
+  extra?: Record<string, unknown>;
+};
+
+export type Sheet = {
+  id: string;
+  title: string;
+  cover?: string;
+  creator?: string;
+  trackCount?: number;
+  description?: string;
+};
+
+export type Artist = {
+  id: string;
+  name: string;
+  avatar?: string;
+  description?: string;
+};
+
+export type Album = {
+  id: string;
+  title: string;
+  artists: string[];
+  cover?: string;
+  publishDate?: string;
+  trackCount?: number;
+};
+
+export type Tag = { id: string; title: string };
+export type TopList = {
+  id: string;
+  title: string;
+  cover?: string;
+  description?: string;
+};
+/** 榜单分组；`getTopLists` 也可直接返回扁平 `TopList[]`。 */
+export type TopListGroup = { title: string; items: TopList[] };
+export type Comment = {
+  id: string;
+  user: string;
+  avatar?: string;
+  content: string;
+  /** Unix 秒 */
+  time?: number;
+  likedCount?: number;
+};
+
+export type Page<T> = { items: T[]; hasMore: boolean };
+
+export type MediaSource = {
+  url: string;
+  headers?: Record<string, string>;
+  quality?: string;
+};
+
+export type Source = {
+  key: string;
+  name: string;
+  qualities: string[];
+  /** 缺省 private */
+  idSpace?: 'shared' | 'private';
+};
+
+export type Setting =
+  | {
+      key: string;
+      type: 'string';
+      label: string;
+      default?: string;
+      required?: boolean;
+      description?: string;
+    }
+  | {
+      key: string;
+      type: 'secret';
+      label: string;
+      default?: string;
+      required?: boolean;
+      description?: string;
+    }
+  | {
+      key: string;
+      type: 'number';
+      label: string;
+      default?: number;
+      min?: number;
+      max?: number;
+      description?: string;
+    }
+  | {
+      key: string;
+      type: 'boolean';
+      label: string;
+      default?: boolean;
+      description?: string;
+    }
+  | {
+      key: string;
+      type: 'select';
+      label: string;
+      options: string[];
+      default?: string;
+      description?: string;
+    };
+
+export type SearchType = 'music' | 'sheet' | 'artist' | 'album';
+
+// ---------- 登录能力（可选） ----------
+
+export type LoginField = {
+  key: string;
+  label: string;
+  type?: 'string' | 'secret' | 'number' | 'tel';
+  placeholder?: string;
+  required?: boolean;
+};
+
+export type LoginAction = { id: string; label: string; cooldownSec?: number };
+
+export type LoginMethod = {
+  id: string;
+  type: 'qr' | 'form' | 'oauth';
+  label: string;
+  description?: string;
+  fields?: LoginField[];
+  actions?: LoginAction[];
+  authorizeUrl?: string;
+  pollIntervalMs?: number;
+};
+
+export type LoginProfile = {
+  nickname?: string;
+  avatar?: string;
+  userId?: string;
+  vip?: boolean;
+};
+
+export type LoginResult = {
+  status:
+    | 'waiting'
+    | 'scanned'
+    | 'need_input'
+    | 'need_action'
+    | 'confirmed'
+    | 'expired'
+    | 'error';
+  session?: string;
+  message?: string;
+  image?: string;
+  url?: string;
+  fields?: LoginField[];
+  actions?: LoginAction[];
+  profile?: LoginProfile;
+  credentials?: Record<string, unknown>;
+  errorCode?: string;
+};
+
+
+export type PluginConfig = {
+  id: string;
+  name: string;
+  version: string;
+  apiVersion: 1;
+  minHostVersion?: string;
+  author?: string;
+  description?: string;
+  homepage?: string;
+  icon?: string;
+  update?: { url: string; changelogUrl?: string };
+  capabilities: string[];
+  searchTypes?: SearchType[];
+  defaultSearchType?: SearchType;
+  sources: Source[];
+  settings?: Setting[];
+  /** 登录方式声明；实现对应方法后宿主自动提供登录入口。 */
+  login?: { description?: string; methods: LoginMethod[] };
+  search?: (ctx: PluginCtx, params: { query: string; page: number; type: SearchType }) => Promise<Page<Track | Sheet | Artist | Album>>;
+  getMediaSource?: (
+    ctx: PluginCtx,
+    params: { track: Track; quality: string },
+  ) => Promise<MediaSource | null>;
+  getLyric?: (
+    ctx: PluginCtx,
+    params: { track: Track },
+  ) => Promise<string | { lyric: string; translation?: string }>;
+  getMusicInfo?: (ctx: PluginCtx, params: { track: Track }) => Promise<Track>;
+  getMusicComments?: (
+    ctx: PluginCtx,
+    params: { track: Track; page: number; sort: string },
+  ) => Promise<Page<Comment>>;
+  getTopLists?: (
+    ctx: PluginCtx,
+    params: Record<string, never>,
+  ) => Promise<TopList[] | TopListGroup[]>;
+  /** 首页推荐位（可选）；每一项按歌单语义展示，详情复用 getMusicSheetInfo。 */
+  getRecommend?: (
+    ctx: PluginCtx,
+    params: Record<string, never>,
+  ) => Promise<Sheet[]>;
+  /** 播放上报（可选）；宿主在曲目真正出声时调用一次，失败应静默。 */
+  reportPlay?: (ctx: PluginCtx, params: { track: Track }) => Promise<void>;
+  getTopListDetail?: (
+    ctx: PluginCtx,
+    params: { topList: TopList; page: number },
+  ) => Promise<Page<Track>>;
+  getRecommendSheetTags?: (
+    ctx: PluginCtx,
+    params: Record<string, never>,
+  ) => Promise<{ pinned: Tag[]; groups: { title: string; tags: Tag[] }[] }>;
+  getRecommendSheetsByTag?: (
+    ctx: PluginCtx,
+    params: { tag: Tag; page: number },
+  ) => Promise<Page<Sheet>>;
+  getMusicSheetInfo?: (
+    ctx: PluginCtx,
+    params: { sheet: Sheet; page: number },
+  ) => Promise<Page<Track>>;
+  getArtistWorks?: (
+    ctx: PluginCtx,
+    params: { artist: Artist; page: number; type: 'music' | 'album' },
+  ) => Promise<Page<Track | Album>>;
+  getAlbumInfo?: (
+    ctx: PluginCtx,
+    params: { album: Album; page: number },
+  ) => Promise<Page<Track>>;
+  importMusicSheet?: (ctx: PluginCtx, params: { url: string }) => Promise<Track[]>;
+  importMusicItem?: (ctx: PluginCtx, params: { url: string }) => Promise<Track | null>;
+  // ---- 可选登录能力 ----
+  loginStart?: (ctx: PluginCtx, params: { method: string; inputs?: Record<string, string> }) => Promise<LoginResult>;
+  loginAction?: (ctx: PluginCtx, params: { session: string; action: string; inputs?: Record<string, string> }) => Promise<LoginResult>;
+  loginPoll?: (ctx: PluginCtx, params: { session: string }) => Promise<LoginResult>;
+  loginLogout?: (ctx: PluginCtx, params: Record<string, never>) => Promise<Record<string, never>>;
+  loginRefresh?: (ctx: PluginCtx, params: Record<string, never>) => Promise<LoginResult>;
+};
+
+export type HttpOptions = {
+  params?: Record<string, string | number | boolean | undefined>;
+  headers?: Record<string, string>;
+  timeout?: number;
+};
+
+export type PluginCtx = {
+  settings: Record<string, unknown>;
+  /** 宿主托管的登录凭证；未登录为 null。 */
+  auth: Record<string, unknown> | null;
+  host: { version: string; platform: string };
+  sourceKey?: string;
+  http: {
+    getJson(url: string, opts?: HttpOptions): Promise<any>;
+    getText(url: string, opts?: HttpOptions): Promise<string>;
+    postJson(url: string, body: unknown, opts?: HttpOptions): Promise<any>;
+    postForm(url: string, fields: Record<string, string>, opts?: HttpOptions): Promise<any>;
+    request(method: string, url: string, opts?: HttpOptions & { body?: unknown }): Promise<any>;
+    /** 读取二进制响应，返回 base64。 */
+    getBytes(url: string, opts?: HttpOptions): Promise<string>;
+    postBytes(url: string, body?: unknown, opts?: HttpOptions): Promise<string>;
+  };
+  cache: {
+    get<T = unknown>(key: string): T | undefined;
+    set(key: string, value: unknown, ttlMs?: number): void;
+    getOrSet<T = unknown>(key: string, ttlMs: number, factory: () => Promise<T>): Promise<T>;
+    remove(key: string): void;
+    clear(): void;
+  };
+  /** 宿主侧加密能力（同步调用宿主桥，不在插件里实现算法）。 */
+  crypto: {
+    md5(text: string): string;
+    aesEncrypt(text: string, key: string, iv: string, mode?: string): string;
+    aesDecrypt(dataB64: string, key: string, iv: string, mode?: string): string;
+    rsaEncrypt(text: string, pem: string): string;
+    rsaEncryptHex(text: string, pem: string): string;
+  };
+  log: {
+    info(...args: unknown[]): void;
+    warn(...args: unknown[]): void;
+    error(...args: unknown[]): void;
+  };
+  error(code: string, message: string, opts?: { retryable?: boolean }): Error;
+};
+
+declare global {
+  const pm: {
+    definePlugin(config: PluginConfig): void;
+    version?: string;
+  };
+}
+
+export {};
