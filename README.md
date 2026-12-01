@@ -42,7 +42,8 @@ npm run test:kugou      # 构建并用 mock ctx 跑单测
 
 - 入口 `src/kugou/index.ts`：声明 `id: 'pm.source.kg'`，source key `kg`（`idSpace: 'shared'`，曲目 id 用 hash）。
 - `crypto.ts`：纯 JS 的 MD5、Base64 解码、签名算法，不依赖宿主或 BigInt。
-- `api.ts`：接口层。搜索/榜单/歌手/专辑/歌单详情/歌词走免签名接口；评论走概念版网关。
+- `api.ts`：接口层。搜索/榜单/歌手/专辑/歌单详情/歌词走免签名接口；网关接口统一使用酷狗概念版
+  （appid 3116 / clientver 11440）参数与签名盐。
 - 已实现全部 14 个标准能力：搜索（music/sheet/artist/album）、取链、歌词、歌曲详情、评论、榜单、
   榜单详情、推荐歌单分类与列表、歌单详情、歌手作品、专辑详情、导入歌曲、导入歌单。
 - 可选能力：
@@ -52,9 +53,17 @@ npm run test:kugou      # 构建并用 mock ctx 跑单测
     （伪 id `recom` / `history` / `pl:<id>`）。
   - 播放上报：`reportPlay` 把播放写入酷狗「最近收听」。
   - 榜单分组：`getTopLists` 返回 `TopListGroup[]`。
-- 取链顺序：`/v6/priv_url`（带 `vip` + `viptoken`，覆盖会员曲目与高音质）→ `/v5/url`
-  （设备注册 + 登录态，320k/flac）→ `m.kugou.com/getSongInfo.php`（免签名 128k）。
+- 取链顺序：登录态 `/song/url/auth` 三步链（`/v1/user_verify` → `/v1/authorization` →
+  `/tracker/v5/url`）→ `/v6/priv_url` → `/v5/url` → `m.kugou.com/getSongInfo.php`（免签名 128k）。
   未登录也能播放免费歌曲，会员曲目/高音质才依赖 `token` 与 `vip_token`。
+
+## 开发约定
+
+- 每个插件维护自己的版本号（`src/<plugin>/index.ts` 的 `version`），与 App 或本仓库
+  `package.json` 的版本无关；每次修改插件都必须升该版本号。
+- 升版本时必须同时更新同文件 `update.log`（本次更新说明）。宿主检测到新版本后，
+  会在更新弹窗里把这段说明展示给用户。
+- 禁止只改代码不升版本、不写更新说明；发布 `dist/` 前先确认版本与 `update.log` 已同步。
 
 ## 安装到 App
 

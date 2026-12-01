@@ -12,8 +12,11 @@ export function createMockCtx({
   const cache = new Map();
 
   const resolve = (method, url, opts) => {
+    const base = String(url).split('?')[0];
     const key = `${method.toUpperCase()} ${url}`;
-    const handler = routes[key] ?? routes[url];
+    const baseKey = `${method.toUpperCase()} ${base}`;
+    // 精确匹配优先，其次忽略 query（插件会把签名参数拼进 URL）。
+    const handler = routes[key] ?? routes[baseKey] ?? routes[url] ?? routes[base];
     if (typeof handler === 'function') return handler(opts);
     return { status: 200, body: {} };
   };

@@ -258,7 +258,7 @@ test('loginRefresh 未登录时抛 AUTH_REQUIRED', async () => {
   );
 });
 
-test('推荐位返回 Sheet 列表并按伪 id 路由', async () => {
+test('推荐位返回分组并按伪 id 路由', async () => {
   const config = loadPlugin();
   assert.equal(typeof config.getRecommend, 'function');
   assert.ok(config.capabilities.includes('getRecommend'));
@@ -285,17 +285,96 @@ test('推荐位返回 Sheet 列表并按伪 id 路由', async () => {
     },
   });
 
-  const sections = await config.getRecommend(ctx, {});
-  assert.ok(sections.length >= 1);
-  assert.equal(sections[0].id, 'recom');
-  assert.equal(sections[0].title, '每日推荐');
+  const groups = await config.getRecommend(ctx, {});
+  assert.ok(groups.length >= 1);
+  assert.equal(groups[0].title, '每日推荐');
+  assert.equal(groups[0].items.length, 1);
+  assert.equal(groups[0].items[0].id, 'recom');
   // 未登录时不出现需要登录的推荐位。
-  assert.ok(!sections.some((s) => s.id === 'history'));
+  const all = groups.flatMap((g) => g.items);
+  assert.ok(!all.some((s) => s.id === 'history'));
 
-  const page = await config.getMusicSheetInfo(ctx, { sheet: sections[0], page: 1 });
+  const page = await config.getMusicSheetInfo(ctx, { sheet: groups[0].items[0], page: 1 });
   assert.equal(page.items.length, 1);
   assert.equal(page.items[0].title, '晴天');
   assert.deepEqual(page.items[0].artists, ['周杰伦']);
+});
+
+test('最近收听解包 info 并归一秒级时长', async () => {
+  const config = loadPlugin();
+  const ctx = createMockCtx({
+    auth: { token: 'T', userid: 'U' },
+    routes: {
+      'POST https://gateway.kugou.com/playhistory/v1/get_songs': () => ({
+        status: 200,
+        body: {
+          status: 1,
+          data: {
+            songs: [
+              {
+                mxid: 111,
+                info: {
+                  name: '自己的路自己走',
+                  singername: '张野',
+                  hash: '5E6BF016244216B6C94B1EE04DE53CF4',
+                  timelen: 223000,
+                  mixsongid: 985899920,
+                  album_id: 214761090,
+                },
+              },
+            ],
+          },
+        },
+      }),
+    },
+  });
+  const page = await config.getMusicSheetInfo(ctx, {
+    sheet: { id: 'history', title: '最近收听' },
+    page: 1,
+  });
+  assert.equal(page.items.length, 1);
+  assert.equal(page.items[0].title, '自己的路自己走');
+  assert.deepEqual(page.items[0].artists, ['张野']);
+  assert.equal(page.items[0].duration, 223);
+  assert.equal(page.items[0].extra.album_audio_id, 985899920);
+});
+
+test('我的歌单曲目按 name/singerinfo/albuminfo 归一', async () => {
+  const config = loadPlugin();
+  const ctx = createMockCtx({
+    auth: { token: 'T', userid: 'U' },
+    routes: {
+      'GET https://gateway.kugou.com/pubsongs/v2/get_other_list_file_nofilt': () => ({
+        status: 200,
+        body: {
+          error_code: 0,
+          data: {
+            count: 1,
+            songs: [
+              {
+                hash: 'DB4AE91DD0A099610A39CF01C253E732',
+                name: '白龙马',
+                timelen: 131000,
+                mixsongid: 885564982,
+                album_id: '192147944',
+                singerinfo: [{ name: '吸引力组合', id: 170554 }],
+                albuminfo: { name: '经典动漫歌曲合辑1' },
+              },
+            ],
+          },
+        },
+      }),
+    },
+  });
+  const page = await config.getMusicSheetInfo(ctx, {
+    sheet: { id: 'pl:collection_3_1_2_0', title: '我喜欢' },
+    page: 1,
+  });
+  assert.equal(page.items.length, 1);
+  assert.equal(page.items[0].title, '白龙马');
+  assert.deepEqual(page.items[0].artists, ['吸引力组合']);
+  assert.equal(page.items[0].album, '经典动漫歌曲合辑1');
+  assert.equal(page.items[0].duration, 131);
 });
 
 test('reportPlay 未登录时静默返回', async () => {
@@ -328,20 +407,29 @@ test('reportPlay 登录后按 album_audio_id 上报最近收听', async () => {
   assert.equal(uploaded.songs[0].op, 1);
 });
 
-test('会员取链优先走 /v6/priv_url 并带上 vip 凭证', async () => {
+test('会员取链先匿名再带 vip 凭证请求 /v6/priv_url', async () => {
   const config = loadPlugin();
-  let body = null;
+  const bodies = [];
   const ctx = createMockCtx({
     auth: { token: 'T', userid: 'U', vip_type: '6', vip_token: 'V' },
     routes: {
       'POST https://gateway.kugou.com/v6/priv_url': (opts) => {
-        body = opts.body;
+        bodies.push(opts.body);
+        // 第一次匿名拿不到明文，第二次带登录态返回明文 tracker_url。
+        if (bodies.length === 1) return { status: 200, body: { status: 1, data: [] } };
         return {
           status: 200,
           body: {
             status: 1,
             data: [
-              { url: 'http://fs.example.com/priv.mp3', bitRate: 320, extName: 'mp3' },
+              {
+                info: {
+                  tracker_url: ['http://fs.example.com/priv.mp3'],
+                  bitrate: 320,
+                  extname: 'mp3',
+                  tracker_type: 'full',
+                },
+              },
             ],
           },
         };
@@ -361,7 +449,13 @@ test('会员取链优先走 /v6/priv_url 并带上 vip 凭证', async () => {
   });
   assert.equal(source.url, 'https://fs.example.com/priv.mp3');
   assert.equal(source.quality, '320k');
-  assert.equal(body.vip, 6);
-  assert.equal(body.tracker_param.viptoken, 'V');
-  assert.equal(body.tracker_param.priv_vip_type, '6');
+  // 匿名请求不带 token、vip 为 0；album_audio_id 必须是字符串。
+  assert.equal(bodies[0].vip, 0);
+  assert.equal(bodies[0].token, undefined);
+  assert.equal(bodies[0].resource.album_audio_id, '1');
+  // 登录态请求带 vip / viptoken。
+  assert.equal(bodies[1].vip, 6);
+  assert.equal(bodies[1].token, 'T');
+  assert.equal(bodies[1].tracker_param.viptoken, 'V');
+  assert.equal(bodies[1].tracker_param.priv_vip_type, '6');
 });

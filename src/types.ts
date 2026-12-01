@@ -48,6 +48,8 @@ export type TopList = {
 };
 /** 榜单分组；`getTopLists` 也可直接返回扁平 `TopList[]`。 */
 export type TopListGroup = { title: string; items: TopList[] };
+/** 推荐位分组；`getRecommend` 也可直接返回扁平 `Sheet[]`。 */
+export type RecommendGroup = { title: string; items: Sheet[] };
 export type Comment = {
   id: string;
   user: string;
@@ -179,7 +181,7 @@ export type PluginConfig = {
   description?: string;
   homepage?: string;
   icon?: string;
-  update?: { url: string; changelogUrl?: string };
+  update?: { url: string; changelogUrl?: string; log?: string };
   capabilities: string[];
   searchTypes?: SearchType[];
   defaultSearchType?: SearchType;

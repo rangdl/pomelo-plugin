@@ -14,6 +14,10 @@ const md5 = (s) => crypto.createHash('md5').update(s, 'utf8').digest('hex');
 const WEB_SALT = 'NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt';
 const ANDROID_UA = 'Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi';
 const SRCAPPID = 2919;
+// 概念版（lite）平台：appid 3116 / clientver 11440。
+const APPID = 3116;
+const CLIENTVER = 11440;
+const DEV = Math.random().toString(36).slice(2, 12).toUpperCase().padEnd(10, 'A');
 
 function webSignature(params, data = '') {
   const str = Object.keys(params)
@@ -48,7 +52,7 @@ function baseParams(appid) {
     mid: 'undefined',
     uuid: '-',
     appid,
-    clientver: 20489,
+    clientver: CLIENTVER,
     clienttime: Math.floor(Date.now() / 1000),
   };
 }
@@ -60,7 +64,7 @@ const keyParams = {
   ...baseParams(1001),
   type: 1,
   plat: 4,
-  qrcode_txt: 'https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=1005&',
+  qrcode_txt: `https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=${APPID}&`,
   srcappid: SRCAPPID,
 };
 keyParams.signature = webSignature(keyParams);
@@ -82,7 +86,7 @@ console.log('请用酷狗 App 扫码，然后在手机上确认登录（5 分钟
 let lastStatus = -1;
 for (let i = 0; i < 150; i += 1) {
   await sleep(2000);
-  const checkParams = { ...baseParams(1005), plat: 4, appid: 1005, srcappid: SRCAPPID, qrcode };
+  const checkParams = { ...baseParams(APPID), plat: 4, appid: APPID, srcappid: SRCAPPID, qrcode, dev: DEV };
   checkParams.signature = webSignature(checkParams);
   const body = await getJson('https://login-user.kugou.com/v2/get_userinfo_qrcode', checkParams);
   const status = body?.data?.status;

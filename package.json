@@ -1,6 +1,6 @@
 {
   "name": "pomelo-plugin-template",
-  "version": "1.0.0",
+  "version": "1.0.6",
   "private": true,
   "type": "module",
   "description": "Pomelo 插件格式 v1 模板项目",

@@ -28,10 +28,14 @@ import {
 pm.definePlugin({
   id: 'pm.source.kg',
   name: '酷狗音乐',
-  version: '1.0.0',
+  version: '1.0.8',
   apiVersion: 1,
   author: 'pomelo',
   description: '酷狗音乐音源：搜索、取链、歌词、榜单、歌单、歌手与专辑、评论、导入',
+  update: {
+    url: 'https://gh-proxy.com/https://raw.githubusercontent.com/rangdl/pomelo-plugin/refs/heads/main/dist/kugou.js',
+    log: 'v1.0.8：推荐位支持分组（每日推荐 / 我的音乐）；修复最近收听与我的歌单点开为空（字段解包与曲名/歌手归一）；时长统一为秒。',
+  },
   sources: [
     {
       key: 'kg',

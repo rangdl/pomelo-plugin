@@ -227,8 +227,9 @@ export function hexToB64(input: string): string {
 
 // ---------- 酷狗签名 ----------
 
-export const ANDROID_SALT = 'OIlwieks28dk2k092lksi2UIkp';
-export const KEY_SALT = '57ae12eb6890223e355ccfcb74edf70d';
+// 概念版（lite）平台盐：appid 3116 / clientver 11440 全套按参考项目 platform=lite 取值。
+export const ANDROID_SALT = 'LnT6xpN3khm36zse0QzvmgTZ3waWdRSA';
+export const KEY_SALT = '185672dd44712f60bb1736df5a377e82';
 
 function stringifyParam(value: unknown): string {
   return typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value);

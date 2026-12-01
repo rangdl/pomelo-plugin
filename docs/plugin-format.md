@@ -526,13 +526,13 @@ await build({
 | lib/features/plugins/presentation/toplists_screen.dart | 榜单页按分组渲染 |
 | docs/plugin-template.js | 改为指向本文档的占位说明 |
 
-## 12. 模板项目 modules/plugin-template
+## 12. 模板项目 pomelo-plugin
 
 > 该目录是**独立仓库**，不纳入主项目版本管理（主仓库 `.gitignore` 已排除）。
-> 本地开发时检出到 `modules/plugin-template` 即可。
+> 本地开发时检出到 `pomelo-plugin` 即可。
 
 ```text
-modules/plugin-template/
+pomelo-plugin/
 ├── package.json          # build / test；"pm": { "apiVersion": 1 }
 ├── tsconfig.json
 ├── src/
@@ -573,7 +573,7 @@ modules/plugin-template/
 
 ## 15. 实施顺序
 
-1. 本文档 + `modules/plugin-template`（不动宿主，先能产出合法插件）。
+1. 本文档 + `pomelo-plugin`（不动宿主，先能产出合法插件）。
 2. `pm` 注入、`definePlugin` 捕获、`PomeloDefinition` 校验。
 3. ctx 桥 + v1 调用的 14 个方法适配。
 4. 安装校验、设置表单、徽章、错误码分流、identity 去重。
