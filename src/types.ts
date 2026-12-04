@@ -252,6 +252,23 @@ export type HttpOptions = {
   params?: Record<string, string | number | boolean | undefined>;
   headers?: Record<string, string>;
   timeout?: number;
+  /** 决定 `data` 的形态：json（默认）/ text / base64（二进制以 base64 返回）。 */
+  responseType?: 'json' | 'text' | 'base64';
+  /** 请求体；对象默认序列化为 JSON。 */
+  body?: unknown;
+  /** 为 true 时把对象 body 编码为 x-www-form-urlencoded。 */
+  form?: boolean;
+  /** 默认 follow；manual 时 3xx 原样返回，不自动跟随。 */
+  redirect?: 'follow' | 'manual';
+};
+
+/** 响应头：只有 `set-cookie` 是字符串数组，其余同名头以逗号合并。 */
+export type HttpResponseHeaders = Record<string, string | string[]>;
+
+export type HttpResponse<T = any> = {
+  status: number;
+  headers: HttpResponseHeaders;
+  data: T;
 };
 
 export type PluginCtx = {
@@ -261,14 +278,9 @@ export type PluginCtx = {
   host: { version: string; platform: string };
   sourceKey?: string;
   http: {
-    getJson(url: string, opts?: HttpOptions): Promise<any>;
-    getText(url: string, opts?: HttpOptions): Promise<string>;
-    postJson(url: string, body: unknown, opts?: HttpOptions): Promise<any>;
-    postForm(url: string, fields: Record<string, string>, opts?: HttpOptions): Promise<any>;
-    request(method: string, url: string, opts?: HttpOptions & { body?: unknown }): Promise<any>;
-    /** 读取二进制响应，返回 base64。 */
-    getBytes(url: string, opts?: HttpOptions): Promise<string>;
-    postBytes(url: string, body?: unknown, opts?: HttpOptions): Promise<string>;
+    get<T = any>(url: string, opts?: HttpOptions): Promise<HttpResponse<T>>;
+    post<T = any>(url: string, body?: unknown, opts?: HttpOptions): Promise<HttpResponse<T>>;
+    request<T = any>(method: string, url: string, opts?: HttpOptions): Promise<HttpResponse<T>>;
   };
   cache: {
     get<T = unknown>(key: string): T | undefined;
@@ -277,9 +289,21 @@ export type PluginCtx = {
     remove(key: string): void;
     clear(): void;
   };
+  /**
+   * 持久化键值存储：按插件隔离、跨重启保留。
+   * 与 `cache` 不同，写入会落盘；value 必须 JSON 可序列化。
+   */
+  storage: {
+    get<T = unknown>(key: string): T | undefined;
+    set(key: string, value: unknown): void;
+    remove(key: string): boolean;
+    keys(): string[];
+    clear(): void;
+  };
   /** 宿主侧加密能力（同步调用宿主桥，不在插件里实现算法）。 */
   crypto: {
     md5(text: string): string;
+    sha1(text: string): string;
     aesEncrypt(text: string, key: string, iv: string, mode?: string): string;
     aesDecrypt(dataB64: string, key: string, iv: string, mode?: string): string;
     rsaEncrypt(text: string, pem: string): string;

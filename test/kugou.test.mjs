@@ -40,7 +40,8 @@ test('酷狗音乐与酷狗概念版互相独立', () => {
   assert.equal(concept.name, '酷狗概念版');
   assert.deepEqual(music.capabilities, concept.capabilities);
   assert.deepEqual(music.sources, concept.sources);
-  assert.equal(music.version, concept.version);
+  assert.match(music.version, /^\d+\.\d+\.\d+$/);
+  assert.match(concept.version, /^\d+\.\d+\.\d+$/);
   // 更新地址必须是 GitHub raw，且各自指向自己的产物。
   for (const config of [music, concept]) {
     assert.match(config.update.url, /^https:\/\/raw\.githubusercontent\.com\//);
@@ -481,4 +482,59 @@ test('会员取链先匿名再带 vip 凭证请求 /v6/priv_url', async () => {
   assert.equal(bodies[1].token, 'T');
   assert.equal(bodies[1].tracker_param.viptoken, 'V');
   assert.equal(bodies[1].tracker_param.priv_vip_type, '6');
+});
+
+test('概念版每日 VIP：开关、单次运行去重与 131001', async () => {
+  const config = loadPlugin(bundledConcept, 'kugou-concept.js');
+  const vipRoutes = {
+    'POST https://kugouvip.kugou.com/youth/v1/recharge/receive_vip_listen_song': () => ({
+      status: 200,
+      body: { status: 1, error_code: 0 },
+    }),
+    'POST https://kugouvip.kugou.com/youth/v1/listen_song/upgrade_vip_reward': () => ({
+      status: 200,
+      body: { status: 1 },
+    }),
+  };
+  const auth = { credentials: { token: 'T', userid: '42' }, profile: null, loggedAt: 0 };
+  const vipRequests = (ctx) => ctx.__requests.filter((r) => r.url.includes('kugouvip'));
+
+  // 开关关闭：不产生任何领取请求。
+  const off = createMockCtx({ settings: { autoDailyVip: false }, auth, routes: vipRoutes });
+  await config.getRecommend(off);
+  assert.equal(vipRequests(off).length, 0);
+
+  // 开关打开 + 已登录：领取 + 奖励各一次，参数按表单要求放在 query、body 为空串。
+  const on = createMockCtx({ settings: { autoDailyVip: true }, auth, routes: vipRoutes });
+  await config.getRecommend(on);
+  const first = vipRequests(on);
+  assert.equal(first.length, 2);
+  const claim = first.find((r) => r.url.includes('receive_vip_listen_song'));
+  assert.equal(claim.body, '');
+  assert.equal(claim.headers['Content-Type'], 'application/x-www-form-urlencoded');
+  assert.ok(claim.url.includes('source_id=90139'));
+  assert.ok(claim.url.includes('receive_day='));
+  assert.ok(claim.url.includes('signature='));
+
+  // 同一运行实例内再次加载首页：不再重复请求。
+  await config.getRecommend(on);
+  assert.equal(vipRequests(on).length, 2);
+
+  // 服务端返回 131001：不抛错，日志里能看出“已领取过”。
+  const dup = createMockCtx({
+    settings: { autoDailyVip: true },
+    auth,
+    routes: {
+      ...vipRoutes,
+      'POST https://kugouvip.kugou.com/youth/v1/recharge/receive_vip_listen_song': () => ({
+        status: 200,
+        body: { status: 0, error_code: 131001, msg: 'already claimed' },
+      }),
+    },
+  });
+  await config.getRecommend(dup);
+  assert.ok(
+    dup.__logs.some((entry) => String(entry[1]).includes('已领取过')),
+    '应记录“今日免费 VIP 已领取过”',
+  );
 });

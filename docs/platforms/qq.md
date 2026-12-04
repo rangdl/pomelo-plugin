@@ -1,0 +1,708 @@
+# QQ 音乐插件实施方案
+
+> 目标：`pm.source.qq`，源 key `qq`。搜索/取链/歌词三条主链路已完整可实施；登录默认采用 **Cookie 表单导入**。宿主已支持 `redirect: 'manual'`，QQ 扫码登录可按 §9 的跳转循环实现，但本方案暂不默认实现。
+
+## 1. 结论与范围
+
+| 能力 | 是否实现 | 说明 |
+|---|---|---|
+| 搜索（music） | ✅ | `c.y.qq.com/soso/fcgi-bin/client_search_cp` |
+| 取链 | ✅ | `u.y.qq.com/cgi-bin/musicu.fcg`：匿名 `CgiGetVkey`，登录 `UrlGetVkey` |
+| 歌词 | ✅ | `c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg` |
+| 登录（Cookie 导入） | ✅ | 表单填 `uin` + `qm_keyst` |
+| 登录（App 扫码） | ✅ 宿主已支持 | `redirect: 'manual'` + `location` 头可逐跳收集 Cookie；见 §9 |
+| 歌单/专辑/歌手/榜单/评论 | ❌（v1） | 写操作要 `g_tk`，本期不做 |
+
+参考来源（4 套独立实现）：
+
+- Coda → `QQMusicAuth.swift`（扫码全流程、`hash33/hash5381`、OAuth、`QQConnectLogin.LoginServer.QQLogin`）、`QQMusicAPI.swift`（搜索/取链/歌词）
+- MyGo Music → `qq.js`（`client_search_cp`、musicu 封装、`g_tk`）
+- Listen1 → `qq.js`（搜索字段、歌词）
+- `fuzz1og/mplayer` → `qqDirect.ts`（musicu 请求形状、vkey 字段）
+
+## 2. 插件声明
+
+```ts
+// src/qq/index.ts
+import type { PluginConfig } from '../types';
+import {
+  search,
+  getMediaSource,
+  getLyric,
+  getMusicInfo,
+  loginStart,
+  loginPoll,
+  loginRefresh,
+  loginLogout,
+} from './api';
+
+const plugin: PluginConfig = {
+  id: 'pm.source.qq',
+  name: 'QQ 音乐',
+  version: '1.0.0',
+  apiVersion: 1,
+  author: 'pomelo',
+  description: 'QQ 音乐搜索、播放与歌词',
+  capabilities: [
+    'search',
+    'getMediaSource',
+    'getLyric',
+    'getMusicInfo',
+    'loginStart',
+    'loginPoll',
+    'loginRefresh',
+    'loginLogout',
+  ],
+  searchTypes: ['music'],
+  defaultSearchType: 'music',
+  sources: [
+    {
+      key: 'qq',
+      name: 'QQ 音乐',
+      qualities: ['flac24bit', 'flac', '320k', '128k'],
+      idSpace: 'shared',
+    },
+  ],
+  login: {
+    description: '从 y.qq.com 登录后的 Cookie 中复制 uin 与 qm_keyst',
+    methods: [
+      {
+        id: 'cookie',
+        type: 'form',
+        label: 'Cookie 登录',
+        fields: [
+          { key: 'uin', label: 'QQ 号（uin 或 wxuin）', required: true, placeholder: '例如 123456789' },
+          { key: 'qm_keyst', label: 'qm_keyst', type: 'secret', required: true },
+          { key: 'qqmusic_key', label: 'qqmusic_key（可选）', type: 'secret' },
+          { key: 'loginType', label: '登录类型（1 微信 / 2 QQ）', type: 'number', placeholder: '2' },
+        ],
+      },
+    ],
+  },
+  search,
+  getMediaSource,
+  getLyric,
+  getMusicInfo,
+  loginStart,
+  loginPoll,
+  loginRefresh,
+  loginLogout,
+};
+
+pm.definePlugin(plugin);
+```
+
+## 3. 常量与请求封装
+
+```ts
+// src/qq/api.ts（常量与工具）
+import type {
+  LoginResult,
+  MediaSource,
+  Page,
+  PluginCtx,
+  Track,
+} from '../types';
+
+const SEARCH_URL = 'https://c.y.qq.com/soso/fcgi-bin/client_search_cp';
+const LYRIC_URL = 'https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg';
+const MUSICU = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
+const STREAM_BASE = 'https://dl.stream.qqmusic.qq.com/';
+const PAGE_SIZE = 30;
+
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+
+const HEADERS: Record<string, string> = {
+  'User-Agent': UA,
+  Referer: 'https://y.qq.com/',
+  Accept: 'application/json, text/plain, */*',
+};
+
+type Credential = {
+  uin: string;
+  loginKey: string;
+  loginType: number;
+  qqmusicKey?: string;
+  qmKeyst?: string;
+};
+
+/** ctx.auth 的形态是 { credentials, profile, loggedAt }；兼容测试宿主可能直接平铺凭证。 */
+function credentials(ctx: PluginCtx): Record<string, any> {
+  const auth = (ctx.auth || {}) as Record<string, any>;
+  return (auth.credentials as Record<string, any>) || auth;
+}
+
+function credentialOf(ctx: PluginCtx): Credential | null {
+  const auth = credentials(ctx);
+  const uin = String(auth.uin || '').replace(/^o/, '');
+  const qmKeyst = String(auth.qm_keyst || '');
+  const qqmusicKey = String(auth.qqmusic_key || '');
+  const loginKey = qmKeyst || qqmusicKey;
+  if (!uin || !loginKey) return null;
+  return {
+    uin,
+    loginKey,
+    loginType: Number(auth.loginType || 2) || 2,
+    qqmusicKey: qqmusicKey || undefined,
+    qmKeyst: qmKeyst || undefined,
+  };
+}
+
+function guid(): string {
+  let out = '';
+  for (let i = 0; i < 10; i += 1) out += Math.floor(Math.random() * 10).toString();
+  return out;
+}
+
+function https(url: unknown): string {
+  const text = typeof url === 'string' ? url : '';
+  if (text.startsWith('//')) return `https:${text}`;
+  return text.replace(/^http:\/\//, 'https://');
+}
+
+/** 搜索/歌词接口可能返回 JSONP，统一剥壳。 */
+function parseMaybeJsonp(text: string): Record<string, any> {
+  const trimmed = String(text || '').trim();
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const start = trimmed.indexOf('(');
+    const end = trimmed.lastIndexOf(')');
+    if (start >= 0 && end > start) {
+      return JSON.parse(trimmed.slice(start + 1, end));
+    }
+    throw new Error('QQ 响应不是 JSON/JSONP');
+  }
+}
+
+async function getJsonp(
+  ctx: PluginCtx,
+  url: string,
+  params: Record<string, string | number>,
+): Promise<Record<string, any>> {
+  // 加 format=json 让服务端直接返回 JSON；仍保留剥壳兜底
+  const res = await ctx.http.get<string>(url, {
+    params: { ...params, format: 'json' },
+    headers: HEADERS,
+    responseType: 'text',
+    timeout: 20000,
+  });
+  return parseMaybeJsonp(String(res.data || ''));
+}
+
+async function musicu(
+  ctx: PluginCtx,
+  payload: Record<string, any>,
+): Promise<Record<string, any>> {
+  const res = await ctx.http.post<Record<string, any>>(MUSICU, payload, {
+    headers: {
+      'User-Agent': UA,
+      Referer: 'https://y.qq.com/',
+      'Content-Type': 'application/json',
+    },
+    timeout: 20000,
+  });
+  const body = res.data || {};
+  if (Number(body.code) !== 0) {
+    throw ctx.error('UPSTREAM_ERROR', `QQ musicu code=${String(body.code)}`, { retryable: true });
+  }
+  return body;
+}
+```
+
+## 4. 搜索
+
+```http
+GET https://c.y.qq.com/soso/fcgi-bin/client_search_cp
+  ?ct=24&qqmusic_ver=1298&remoteplace=txt.yqq.top&t=0&aggr=1&cr=1
+  &catZhida=0&lossless=0&flag_qc=0&p=1&n=30&w=<关键词>&g_tk=5381&format=json
+```
+
+响应：
+
+```json
+{
+  "code": 0,
+  "data": {
+    "song": {
+      "totalnum": 100,
+      "list": [
+        {
+          "songmid": "0039MnYb0qxYhV",
+          "songid": 123,
+          "songname": "歌名",
+          "singer": [{ "name": "歌手" }],
+          "albumname": "专辑",
+          "albummid": "002...",
+          "interval": 240,
+          "media_mid": "0039MnYb0qxYhV"
+        }
+      ]
+    }
+  }
+}
+```
+
+```ts
+function toTrack(raw: Record<string, any>): Track | null {
+  const mid = String(raw.songmid || raw.mid || '');
+  if (!mid) return null;
+  const mediaMid = String(raw.media_mid || raw.file?.media_mid || mid);
+
+  return {
+    id: mid,
+    title: String(raw.songname || raw.name || raw.title || ''),
+    artists: Array.isArray(raw.singer)
+      ? raw.singer.map((item: any) => String(item?.name || '')).filter(Boolean)
+      : [],
+    album: raw.albumname ? String(raw.albumname) : undefined,
+    duration: Number(raw.interval || 0) || undefined,
+    cover: raw.albummid
+      ? `https://y.gtimg.cn/music/photo_new/T002R300x300M000${raw.albummid}.jpg`
+      : undefined,
+    extra: {
+      songmid: mid,
+      mediaMid,
+      songid: raw.songid ? String(raw.songid) : undefined,
+      albumMid: raw.albummid ? String(raw.albummid) : undefined,
+    },
+  };
+}
+
+export async function search(
+  ctx: PluginCtx,
+  params: { query: string; page: number; type: string },
+): Promise<Page<Track>> {
+  if (params.type !== 'music') return { items: [], hasMore: false };
+
+  const page = Math.max(1, Math.floor(params.page || 1));
+  const body = await getJsonp(ctx, SEARCH_URL, {
+    ct: 24,
+    qqmusic_ver: 1298,
+    remoteplace: 'txt.yqq.top',
+    t: 0,
+    aggr: 1,
+    cr: 1,
+    catZhida: 0,
+    lossless: 0,
+    flag_qc: 0,
+    p: page,
+    n: PAGE_SIZE,
+    w: params.query,
+    g_tk: 5381,
+  });
+
+  const list = body?.data?.song?.list;
+  if (!Array.isArray(list)) {
+    throw ctx.error('UPSTREAM_ERROR', 'QQ 搜索响应缺少 data.song.list', { retryable: true });
+  }
+
+  const items = list.map(toTrack).filter((item: Track | null): item is Track => !!item);
+  const total = Number(body?.data?.song?.totalnum || 0);
+  return { items, hasMore: total > 0 ? page * PAGE_SIZE < total : items.length >= PAGE_SIZE };
+}
+```
+
+## 5. 取链
+
+### 5.1 匿名（128k）
+
+```json
+POST https://u.y.qq.com/cgi-bin/musicu.fcg
+{
+  "comm": { "uin": 0, "format": "json", "ct": 24, "cv": 0 },
+  "req_0": {
+    "module": "vkey.GetVkeyServer",
+    "method": "CgiGetVkey",
+    "param": {
+      "guid": "0123456789",
+      "songmid": ["<songmid>"],
+      "songtype": [0],
+      "uin": "0",
+      "loginflag": 1,
+      "platform": "20"
+    }
+  }
+}
+```
+
+响应 `req_0.data.midurlinfo[0].purl`，拼 `https://dl.stream.qqmusic.qq.com/`。
+
+### 5.2 登录（320k / flac / hires）
+
+```json
+POST https://u.y.qq.com/cgi-bin/musicu.fcg
+{
+  "comm": {
+    "uin": 123456789, "format": "json", "ct": 24, "cv": 0,
+    "authst": "<qm_keyst>", "tmeLoginType": 2
+  },
+  "req_0": {
+    "module": "music.vkey.GetVkey",
+    "method": "UrlGetVkey",
+    "param": {
+      "guid": "0123456789",
+      "songmid": ["<songmid>"],
+      "songtype": [0],
+      "uin": "123456789",
+      "loginflag": 1,
+      "platform": "20",
+      "authst": "<qm_keyst>",
+      "filename": ["M800<songmid><mediaMid>.mp3"]
+    }
+  }
+}
+```
+
+filename 前缀：
+
+| 宿主 quality | 前缀 | 扩展名 |
+|---|---|---|
+| `128k` | `M500` | `mp3` |
+| `320k` | `M800` | `mp3` |
+| `flac` | `F000` | `flac` |
+| `flac24bit` | `RS01` | `flac` |
+
+```ts
+const FILE_SPEC: Record<string, { prefix: string; ext: string; quality: string }> = {
+  '128k': { prefix: 'M500', ext: 'mp3', quality: '128k' },
+  '320k': { prefix: 'M800', ext: 'mp3', quality: '320k' },
+  flac: { prefix: 'F000', ext: 'flac', quality: 'flac' },
+  flac24bit: { prefix: 'RS01', ext: 'flac', quality: 'flac24bit' },
+};
+
+type VkeyResult = { url: string; quality: string };
+
+async function requestVkey(
+  ctx: PluginCtx,
+  track: Track,
+  level: string,
+  credential: Credential | null,
+): Promise<VkeyResult> {
+  const spec = FILE_SPEC[level] || FILE_SPEC['128k'];
+  const songmid = String(track.id || track.extra?.songmid || '');
+  const mediaMid = String(track.extra?.mediaMid || songmid);
+  const g = guid();
+
+  // 未登录只能走 CgiGetVkey 的 M500；请求更高档没有意义
+  if (!credential) {
+    const body = await musicu(ctx, {
+      comm: { uin: 0, format: 'json', ct: 24, cv: 0 },
+      req_0: {
+        module: 'vkey.GetVkeyServer',
+        method: 'CgiGetVkey',
+        param: {
+          guid: g,
+          songmid: [songmid],
+          songtype: [0],
+          uin: '0',
+          loginflag: 1,
+          platform: '20',
+        },
+      },
+    });
+    const purl = body?.req_0?.data?.midurlinfo?.[0]?.purl;
+    const url = purl ? https(purl.startsWith('http') ? purl : `${STREAM_BASE}${purl}`) : '';
+    return { url, quality: '128k' };
+  }
+
+  const filename = `${spec.prefix}${songmid}${mediaMid}.${spec.ext}`;
+  const body = await musicu(ctx, {
+    comm: {
+      uin: Number(credential.uin) || 0,
+      format: 'json',
+      ct: 24,
+      cv: 0,
+      authst: credential.loginKey,
+      tmeLoginType: credential.loginType,
+    },
+    req_0: {
+      module: 'music.vkey.GetVkey',
+      method: 'UrlGetVkey',
+      param: {
+        guid: g,
+        songmid: [songmid],
+        songtype: [0],
+        uin: credential.uin,
+        loginflag: 1,
+        platform: '20',
+        authst: credential.loginKey,
+        filename: [filename],
+      },
+    },
+  });
+
+  const info = body?.req_0?.data?.midurlinfo?.[0];
+  const purl = info?.purl;
+  const url = purl ? https(purl.startsWith('http') ? purl : `${STREAM_BASE}${purl}`) : '';
+  return { url, quality: spec.quality };
+}
+
+export async function getMediaSource(
+  ctx: PluginCtx,
+  params: { track: Track; quality: string },
+): Promise<MediaSource | null> {
+  const credential = credentialOf(ctx);
+  const priority =
+    params.quality === 'flac24bit'
+      ? ['flac24bit', 'flac', '320k', '128k']
+      : params.quality === 'flac'
+        ? ['flac', '320k', '128k']
+        : params.quality === '320k'
+          ? ['320k', '128k']
+          : ['128k'];
+
+  for (const level of priority) {
+    // 匿名时 requestVkey 内部会自动落到 M500，不重复试高档
+    if (!credential && level !== '128k') continue;
+
+    const result = await requestVkey(ctx, params.track, level, credential);
+    if (result.url) {
+      return {
+        url: result.url,
+        quality: result.quality,
+        headers: {
+          Referer: 'https://y.qq.com/',
+          'User-Agent': UA,
+        },
+      };
+    }
+  }
+
+  return null; // 版权/VIP 限制
+}
+```
+
+## 6. 歌词
+
+```http
+GET https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg
+  ?songmid=<songmid>&format=json&nobase64=1&g_tk=5381
+Referer: https://y.qq.com/portal/player.html
+```
+
+响应：`{ retcode: 0, code: 0, lyric: "[00:00.00]...", trans: "..." }`。`nobase64=1` 时 `lyric/trans` 是明文；若仍拿到 base64（不含 `[`），用下面的纯 JS 解码器解一次。
+
+```ts
+const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function base64ToBytes(input: string): Uint8Array {
+  const clean = String(input).replace(/[\s=]+/g, '');
+  const out: number[] = [];
+  let buffer = 0;
+  let bits = 0;
+  for (let i = 0; i < clean.length; i += 1) {
+    const value = B64_CHARS.indexOf(clean[i]);
+    if (value < 0) continue;
+    buffer = (buffer << 6) | value;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push((buffer >> bits) & 0xff);
+    }
+  }
+  return new Uint8Array(out);
+}
+
+function utf8Decode(bytes: Uint8Array): string {
+  let out = '';
+  let i = 0;
+  while (i < bytes.length) {
+    const first = bytes[i];
+    if (first < 0x80) {
+      out += String.fromCharCode(first);
+      i += 1;
+    } else if (first < 0xe0 && i + 1 < bytes.length) {
+      out += String.fromCharCode(((first & 0x1f) << 6) | (bytes[i + 1] & 0x3f));
+      i += 2;
+    } else if (first < 0xf0 && i + 2 < bytes.length) {
+      out += String.fromCharCode(
+        ((first & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f),
+      );
+      i += 3;
+    } else if (i + 3 < bytes.length) {
+      let code =
+        ((first & 0x07) << 18) |
+        ((bytes[i + 1] & 0x3f) << 12) |
+        ((bytes[i + 2] & 0x3f) << 6) |
+        (bytes[i + 3] & 0x3f);
+      code -= 0x10000;
+      out += String.fromCharCode(0xd800 + (code >> 10), 0xdc00 + (code & 0x3ff));
+      i += 4;
+    } else {
+      break;
+    }
+  }
+  return out;
+}
+
+function decodeMaybeBase64(text: string): string {
+  const value = String(text || '');
+  if (!value || value.includes('[')) return value;
+  try {
+    return utf8Decode(base64ToBytes(value));
+  } catch {
+    return value;
+  }
+}
+
+export async function getLyric(
+  ctx: PluginCtx,
+  params: { track: Track },
+): Promise<{ lyric: string; translation?: string }> {
+  const songmid = String(params.track.id || params.track.extra?.songmid || '');
+  if (!songmid) return { lyric: '' };
+
+  const body = await getJsonp(ctx, LYRIC_URL, {
+    songmid,
+    nobase64: 1,
+    g_tk: 5381,
+  });
+
+  if (Number(body.retcode ?? body.code ?? 0) !== 0) return { lyric: '' };
+  return {
+    lyric: decodeMaybeBase64(String(body.lyric || '')),
+    translation: body.trans ? decodeMaybeBase64(String(body.trans)) : undefined,
+  };
+}
+
+export async function getMusicInfo(
+  _ctx: PluginCtx,
+  params: { track: Track },
+): Promise<Track> {
+  return params.track;
+}
+```
+
+## 7. Cookie 登录（form）
+
+宿主对 `type:'form'` 的交互：先展示 `fields`，用户填写后调用 `loginStart({ method:'cookie', inputs })`。因此在 `loginStart` 里直接校验并返回 `confirmed`。
+
+```ts
+export async function loginStart(
+  ctx: PluginCtx,
+  params: { method: string; inputs?: Record<string, any> },
+): Promise<LoginResult> {
+  if (params.method !== 'cookie') {
+    return {
+      status: 'error',
+      message: '本插件未实现 QQ 扫码登录，请使用 Cookie 登录',
+      errorCode: 'UNSUPPORTED',
+    };
+  }
+
+  const inputs = params.inputs || {};
+  const uin = String(inputs.uin || '').replace(/^o/, '').trim();
+  const qmKeyst = String(inputs.qm_keyst || '').trim();
+  const qqmusicKey = String(inputs.qqmusic_key || '').trim();
+  const loginType = Number(inputs.loginType || 2) === 1 ? 1 : 2;
+
+  if (!/^\d{5,}$/.test(uin)) {
+    return { status: 'error', message: 'uin 必须是纯数字 QQ 号', errorCode: 'INVALID_SETTINGS' };
+  }
+  if (!qmKeyst && !qqmusicKey) {
+    return { status: 'error', message: '请至少填写 qm_keyst 或 qqmusic_key', errorCode: 'INVALID_SETTINGS' };
+  }
+
+  return {
+    status: 'confirmed',
+    credentials: {
+      uin,
+      qm_keyst: qmKeyst || qqmusicKey,
+      ...(qqmusicKey ? { qqmusic_key: qqmusicKey } : {}),
+      loginType,
+    },
+    profile: { userId: uin },
+  };
+}
+
+export async function loginPoll(
+  _ctx: PluginCtx,
+  _params: { session: string },
+): Promise<LoginResult> {
+  return { status: 'error', message: 'Cookie 登录不需要轮询', errorCode: 'UNSUPPORTED' };
+}
+
+export async function loginRefresh(ctx: PluginCtx): Promise<LoginResult> {
+  const credential = credentialOf(ctx);
+  if (!credential) return { status: 'expired', message: 'QQ 登录已失效，请重新粘贴 Cookie' };
+  // Cookie 无法续期；能读到凭证就交给宿主重试一次，失败后会重新弹登录
+  return { status: 'confirmed', credentials: credentials(ctx), profile: { userId: credential.uin } };
+}
+
+export async function loginLogout(
+  _ctx: PluginCtx,
+  _params: Record<string, never>,
+): Promise<Record<string, never>> {
+  return {};
+}
+```
+
+## 8. 音质与字段映射
+
+| 宿主 quality | filename | 匿名 | 登录 |
+|---|---|---|---|
+| `128k` | `M500…mp3` | ✅ | ✅ |
+| `320k` | `M800…mp3` | ❌ | ✅ |
+| `flac` | `F000…flac` | ❌ | ✅ |
+| `flac24bit` | `RS01…flac` | ❌ | ✅ |
+
+| 宿主字段 | QQ 字段 | 处理 |
+|---|---|---|
+| `Track.id` | `songmid` | |
+| `Track.title` | `songname` | |
+| `Track.artists` | `singer[].name` | |
+| `Track.album` | `albumname` | |
+| `Track.duration` | `interval` | 已是秒 |
+| `Track.cover` | `albummid` | 拼 `y.gtimg.cn/music/photo_new/T002R300x300M000{mid}.jpg` |
+| `extra.mediaMid` | `media_mid` / `file.media_mid` | 取链 filename 必带 |
+| `extra.songid` | `songid` | 旧接口备用 |
+
+## 9. QQ 扫码登录的实现路径（宿主已具备能力）
+
+Coda 的扫码流程是：
+
+```text
+ptqrshow → ptqrlogin(拿到 callback URL)
+        → GET callback URL（302 → check_sig → 302 → graph authorize → 302 → y.qq.com?code=...）
+            每一跳都要收集 Set-Cookie（p_skey 在 graph.qq.com 域，y.qq.com 的 p_skey 不能混用）
+        → 从最后一跳的 Location/URL 里取 code
+        → POST musicu QQConnectLogin.LoginServer.QQLogin { code } → musickey
+```
+
+PM 的实现方式：
+
+1. 每一跳请求都传 `redirect: 'manual'`，宿主会返回 3xx 原始响应；
+2. 从 `res.headers.location` 取下一跳地址（可能是相对路径，需要按当前 URL 解析）；
+3. 从 `res.headers['set-cookie']` 收集该域下的 Cookie（数组，保留每个完整值）；
+4. 循环到不再 3xx，从最终 `location` / 查询串里取 `code`，再调 `QQLogin`。
+
+宿主不返回 `response.url`，但 manual 模式下每跳的 `location` 已经足够拼出完整链路。本方案默认仍用 Cookie 表单，扫码流程留作可选实现（`login.methods` 里增加 `qr` 即可）。
+
+## 10. 错误与降级
+
+| 场景 | 处理 |
+|---|---|
+| 搜索 `code != 0` | `UPSTREAM_ERROR` |
+| musicu 顶层 `code != 0` | `UPSTREAM_ERROR` |
+| `req_0.code != 0` | 视为该档不可用，降档 |
+| `purl` 为空 | 降档；全空返回 `null` |
+| 登录凭证过期 | `loginRefresh` 返回 `expired`，宿主重新弹表单 |
+| 歌词 `retcode != 0` | 返回空歌词，不抛错 |
+
+## 11. 首轮联调断言
+
+1. 搜索“周杰伦”，`data.song.list` 非空，首条 `songmid` 长度 14、`interval` 为秒。
+2. 匿名 `getMediaSource('128k')` 返回 `dl.stream.qqmusic.qq.com` 的 URL，`HEAD` 返回 `200/206`。
+3. 匿名请求 `320k` 时必须自动落回 `128k`，不能返回 320k 的假标记。
+4. 歌词 `nobase64=1` 返回以 `[` 开头；若返回 base64，`decodeMaybeBase64` 能还原。
+5. 粘贴正确 Cookie 后，`getMediaSource('320k')` 的 filename 以 `M800` 开头且 `purl` 非空。
+6. 清空 `qm_keyst` 后调 `loginRefresh`，返回 `expired`。
+
+## 12. 风险
+
+- `media_mid` 不是 `songmid` 时，filename 拼错会直接 `purl` 为空；必须优先用搜索结果里的 `media_mid`。
+- QQ 对匿名 vkey 有频控，连续取链失败时不要无限重试；`UPSTREAM_ERROR` 的 `retryable` 交给宿主兜底链。
+- Cookie 导入的 `uin` 若是微信登录，Cookie 里可能是 `wxuin`；表单允许用户填 `wxuin`，同时 `loginType` 选 1。
+- 版权曲目即使登录也可能 `purl` 为空，这是平台限制，不是插件 bug。

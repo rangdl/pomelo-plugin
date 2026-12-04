@@ -29,13 +29,13 @@ import {
 pm.definePlugin({
   id: 'pm.source.kugou-concept',
   name: '酷狗概念版',
-  version: '1.1.0',
+  version: '1.2.0',
   apiVersion: 1,
   author: 'pomelo',
   description: '酷狗音乐音源：搜索、取链、歌词、榜单、歌单、歌手与专辑、评论、导入',
   update: {
     url: 'https://raw.githubusercontent.com/rangdl/pomelo-plugin/refs/heads/main/dist/kugou-concept.js',
-    log: 'v1.1.0：从原酷狗插件拆出独立的概念版（lite 平台参数），与酷狗音乐互不影响；更新地址统一为 GitHub raw。',
+    log: 'v1.2.0：新增概念版每日 VIP 自动领取开关；修复宿主 ctx.auth 嵌套结构下的凭证读取；适配 ctx.http 新接口（不再按状态码抛错）。',
   },
   sources: [
     {
@@ -47,6 +47,16 @@ pm.definePlugin({
   ],
   searchTypes: ['music', 'sheet', 'artist', 'album'],
   defaultSearchType: 'music',
+  settings: [
+    {
+      key: 'autoDailyVip',
+      type: 'boolean',
+      label: '自动领取每日 VIP',
+      default: false,
+      description:
+        '仅酷狗概念版：每次启动后首次加载首页时尝试领取当天免费听歌 VIP。单次运行内按日期只请求一次；同一天重复打开由服务端判定，不会重复到账。',
+    },
+  ],
   login: {
     description: '登录后可播放部分 VIP 歌曲',
     methods: [

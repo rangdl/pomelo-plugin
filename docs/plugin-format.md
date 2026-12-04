@@ -2,11 +2,11 @@
 
 > 状态：已实施（v1）
 > 适用：宿主 `feat/music-complete` 分支起；QuickJS-NG 0.14.0
-> 本文档是 Pomelo 自有插件格式的唯一规范来源。老 MusicFree 插件与 LX 脚本分别由 docs/compat/musicfree.md、docs/compat/lx.md 描述，不受本规范约束。
+> 本文档是 Pomelo 插件格式的**唯一正式版本**，只在插件仓库维护；主仓 `docs/plugin-format.md` 只是指向本文件的存根，不再保留副本。老 MusicFree 插件与 LX 脚本分别由 docs/compat/musicfree.md、docs/compat/lx.md 描述，不受本规范约束。
 
 ## 1. 概述
 
-Pomelo 插件格式 v1（下称 PM v1）是 Pomelo 自有的单文件插件格式。设计原则：
+Pomelo 插件格式 v1（下称 PM）是 Pomelo 自有的单文件插件格式。设计原则：
 
 1. **单文件交付**：构建产物只有一个 `.js`，直接安装，无 zip、无 manifest 文件、无资源目录。
 2. **纯自有结构**：不出现 `platform`、`sourceKeys`、`qualitys`、`musicList`、`isEnd` 等 MusicFree 兼容字段。
@@ -76,7 +76,7 @@ pm.definePlugin({
 | `description` | string | 否 | 简介 |
 | `homepage` | string | 否 | 项目主页，仅 https |
 | `icon` | string | 否 | 列表头像，仅 https URL（v1 不做包内图标文件） |
-| `update` | `{ url, changelogUrl?, log? }` | 否 | 更新检查地址（返回同格式 `.js`，必须使用 GitHub raw 地址）、更新日志页，以及本次版本的更新说明 `log`（宿主发现新版本时展示） |
+| `update` | `{ url, changelogUrl?, log? }` | 否 | 更新检查地址（返回同格式 `.js`，必须是可公开直链的 https 地址；仓库默认用 GitHub raw）、更新日志页，以及本次版本的更新说明 `log`（宿主发现新版本时展示） |
 | `capabilities` | string[] | 是 | 实现的方法名，只允许第 6 节列出的方法（14 个标准方法 + 可选方法：登录方法、`getRecommend`、`reportPlay`） |
 | `login` | object | 否 | 登录方式声明，见 6.1 |
 | `searchTypes` | string[] | 否 | `music` / `sheet` / `artist` / `album`，缺省全部 |
@@ -122,8 +122,10 @@ type Setting =
 4. `id` / `name` / `version` 格式合法。
 5. `sources` 非空，`key` 非空且各源 `key` 不重复。
 6. `capabilities` 每个值都在第 6 节的方法名内（标准方法或可选方法）。
-7. `capabilities` 声明的方法全部真实存在且为函数；反之（方法存在但未声明）视为不可用。
+7. `capabilities` 声明的方法必须真实存在且为函数。
 8. 同一文件同时出现 `pm.definePlugin` 与 `module.exports` → 按 PM 处理并记 warning。
+
+> 能力清单以运行时实际导出为准：宿主安装时会反射插件对象上挂载的方法来展示能力。`capabilities` 是作者的兼容声明，必须覆盖所有已导出的方法；漏写不会让方法消失，但会让声明与实际不一致（自检命令 `npm run check` 会报错）。
 
 ## 5. ctx 上下文
 
@@ -137,18 +139,17 @@ ctx = {
   sourceKey: 'kw',        // 取链/歌词调用时为当前曲目音源；内容方法为 undefined
 
   http: {
-    getJson(url, opts),          // → object；响应解析为 JSON
-    getText(url, opts),          // → string
-    getBytes(url, opts),         // → base64（二进制响应）
-    postJson(url, body, opts),   // body 序列化为 JSON
-    postForm(url, fields, opts), // application/x-www-form-urlencoded
-    postBytes(url, body, opts),  // → base64（二进制响应）
-    request(method, url, opts),  // 逃生口
-    // opts: { params?, headers?, timeout? }
+    get(url, opts),                // → { status, headers, data }
+    post(url, body, opts),         // → { status, headers, data }
+    request(method, url, opts),    // 逃生口，返回同 get/post
+    // opts: { params?, headers?, timeout?, body?, form?, responseType?, redirect? }
+    // responseType: 'json'（默认）| 'text' | 'base64'
+    // redirect: 'follow'（默认）| 'manual'
   },
 
   crypto: {
     md5(text),                          // → hex
+    sha1(text),                         // → hex
     aesEncrypt(text, key, iv, mode?),   // → base64 密文；mode 支持 aes-128/192/256-cbc 与 ecb，默认 aes-128-cbc
     aesDecrypt(base64, key, iv, mode?), // → 明文
     rsaEncrypt(text, pem),              // → base64
@@ -163,6 +164,14 @@ ctx = {
     clear(),
   },
 
+  storage: {
+    get(key),                    // → value | undefined
+    set(key, value),             // 同步落盘
+    remove(key),                 // → boolean
+    keys(),                      // → string[]
+    clear(),
+  },
+
   log: { info(...), warn(...), error(...) },
 
   error(code, message, { retryable = false } = {}), // 返回 Error，直接 throw
@@ -171,10 +180,11 @@ ctx = {
 
 约定：
 
-- `http` 只允许 http/https；默认超时 20s；单响应上限 5MB；自动带宿主 UA。非 2xx 抛 `ctx.error('UPSTREAM_ERROR', ...)`，错误对象附带 `status` 与 `bodySnippet`（前 200 字符）。需要原始字节时用 `getBytes/postBytes`，响应以 base64 返回。
+- `http` 只允许 http/https；默认超时 20s；单响应上限 5MB；自动带宿主 UA。所有请求统一返回 `{ status, headers, data }`，**只要收到 HTTP 响应就 resolve，不按状态码抛错**（4xx/5xx 由插件自己判断）。`headers` 键统一小写，同名头以逗号合并；`set-cookie` 例外，值是 `string[]`，每个元素是原始完整 Cookie（合并会破坏 `Expires` 里的逗号）。`data` 的形态由 `opts.responseType` 决定：`json`（默认，空响应体返回 `null`，非法 JSON 抛 `PARSE_ERROR`）、`text`、`base64`（二进制响应以 base64 返回）。对象 body 默认序列化为 JSON，`opts.form` 为 true 时编码为 `x-www-form-urlencoded`。`opts.redirect` 默认 `follow`；设为 `manual` 时不跟随重定向，3xx 作为正常响应返回（`headers.location` 可用）。真正拿不到响应（DNS/连接失败、超时、超 5MB）才抛 `UPSTREAM_ERROR`；`follow` 模式只暴露最终响应头，中间跳的 `Set-Cookie` 看不到，需要抓重定向 Cookie 时用 `manual` 逐跳处理。
 - `crypto` 由宿主 Dart 侧统一实现（`crypto` + `pointycastle`），插件不要自带加解密算法；全部为同步调用。
 - `auth` 由宿主托管：登录成功后宿主保存 `loginStart` 返回的 `credentials` 与 `profile`，插件只读，不写入 `settings`；`loginLogout` 时清空。
 - `cache` 的 key 由宿主自动加 `插件id + sourceKey` 前缀；key ≤ 128 字符；value 必须 JSON 可序列化（禁止 BigInt、函数、循环引用）。运行时回收（闲置 10 分钟）即失效，不跨重启。
+- `storage` 是**持久化**存储，按插件 id 隔离，跨重启与插件升级保留；与 `cache` 的区别是写入即落盘。key 为 1..128 字符且不能含控制字符；value 必须 JSON 可序列化。限制：单值 ≤ 256KB、单插件总量 ≤ 1MB、键数 ≤ 512，超限抛 `STORAGE_ERROR`。全部为同步调用。明文存储，不要放密码类敏感信息（登录凭证走 `ctx.auth`）。插件卸载时宿主删除对应文件；**不纳入备份**。
 - `log` 输出桥接到宿主日志文件，自动带插件 id 前缀。
 - `params`、返回值、`Track.extra` 只允许 JSON 可序列化类型。
 
@@ -187,9 +197,11 @@ ctx = {
 | `AUTH_REQUIRED` | 需要登录/设置缺失失效 | 不兜底，提示去插件设置 |
 | `INVALID_SETTINGS` | 设置值不可用 | 同上 |
 | `RATE_LIMITED` | 上游限流 | 走兜底链 |
-| `UPSTREAM_ERROR` | 上游错误/网络失败/超时 | 走兜底链 |
+| `UPSTREAM_ERROR` | 网络层失败（DNS/连接/超时/超 5MB） | 走兜底链 |
+| `PARSE_ERROR` | `responseType: 'json'` 但响应不是合法 JSON | 走兜底链 |
 | `NOT_FOUND` | 资源不存在 | 走兜底链 |
 | `UNSUPPORTED` | 方法/参数不支持 | 不兜底，记日志 |
+| `STORAGE_ERROR` | 持久化存储操作失败（超限、非法 key/value、落盘失败） | 不兜底，记日志 |
 
 默认映射：插件抛出无 `code` 的异常或宿主超时 → 按 `UPSTREAM_ERROR` + `retryable: true` 处理。
 
@@ -247,6 +259,8 @@ type Comment= { id: string; user: string; avatar?: string; content: string;
 ```
 
 质量 token 推荐集：`128k` / `320k` / `flac` / `flac24bit`；插件可扩展，宿主按 `sources[].qualities` 声明顺序做降档。
+
+宿主传给 `getMediaSource` 的 `quality` 就是这套档位名（`128k` / `320k` / `flac` / `flac24bit`），插件不需要再识别 MusicFree 的 `low` / `standard` / `high` / `super`；那套取值只用于 MusicFree 兼容插件，与 PM 插件无关。
 
 ### 6.1 登录能力（可选）
 
@@ -348,9 +362,13 @@ loginStart(method, inputs)
 
 | 方法 | params | 返回 |
 |---|---|---|
-| `getRecommend` | `{}` | `Sheet[]` |
+| `getRecommend` | `{}` | `Sheet[] \| RecommendGroup[]` |
+
+其中 `RecommendGroup = { title: string; items: Sheet[] }`。
 
 - 每一项按歌单语义（`Sheet`）展示，宿主在首页渲染成「为你推荐」区块。
+- 可以返回扁平 `Sheet[]`，也可以按组返回：每个分组渲染成独立区块，标题取 `group.title`；扁平返回等价于一个无标题分组，宿主兜底显示「为你推荐」。
+- 分组内只有一个条目时（如「每日推荐」），宿主直接展开该条目里的歌曲；多个条目时铺成封面网格。
 - 点开条目时宿主调用 `getMusicSheetInfo`；`sheet.id` 由插件自定义（如 `recom`、`history`、`cloud`、`pl:<id>`），插件在自己的 `getMusicSheetInfo` 里按前缀路由。
 - 依赖登录的条目在未登录时可以省略；若没有可用条目返回空数组即可，不要抛 `AUTH_REQUIRED`，推荐区保持静默。
 - `getRecommend` 与 `getTopLists` 互不替代：榜单只放排行榜，推荐位放个性化集合。二者可以只实现其一。
@@ -387,7 +405,7 @@ function ensureReady(ctx) {
 ```
 
 - 脚本会被执行多次：安装探测一次、每次新建运行时一次。任何“只应发生一次”的副作用不得放顶层。
-- 运行时闲置 10 分钟被宿主回收；`ctx.cache`、顶层变量随实例销毁。
+- 运行时闲置 10 分钟被宿主回收；`ctx.cache`、顶层变量随实例销毁，`ctx.storage` 不受影响。
 - 宿主对插件方法的调用串行化；超时直接 kill 该 worker，不影响 UI。
 
 ### 每方法默认超时
@@ -410,11 +428,13 @@ function ensureReady(ctx) {
 ### 8.2 身份规则
 
 ```text
-shared  源：identity = sourceKey + ':' + id
-private 源：identity = pluginId  + ':' + sourceKey + ':' + id
+PM shared  源：identity = sourceKey + ':' + id
+PM private 源：identity = pluginId  + ':' + sourceKey + ':' + id
+非 PM 插件  ：identity = pluginId  + ':' + id
 ```
 
-`_pluginId` 不参与身份，只是**归属标记**：合并时取谁的数据、播放时优先找谁、兜底时排除谁。
+`pluginId` 不参与 PM shared 源的身份，只是**归属标记**：合并时取谁的数据、播放时优先找谁、兜底时排除谁。
+宿主模型里对应字段就是 `Track.pluginId`（不是插件契约字段）。
 
 ### 8.3 宿主行为
 
@@ -440,13 +460,13 @@ private 源：identity = pluginId  + ':' + sourceKey + ':' + id
 
 ```text
 执行脚本后：
-1. 捕获到 pm.definePlugin → PM v1
+1. 捕获到 pm.definePlugin → PM
 2. 否则 module.exports 含函数 → MusicFree 兼容（走 docs/compat/musicfree.md）
 3. 否则出现 lx.send('inited') → LX（走 docs/compat/lx.md）
 4. 都不满足 → 报错
 ```
 
-三条路径完全独立，PM v1 不为兼容做任何妥协。
+三条路径完全独立，PM 不为兼容做任何妥协。
 
 ### 9.2 记录模型
 
@@ -474,16 +494,17 @@ v1 记录的主键 `id` 直接取声明的 `id`；不做任何平台名推断。
 ### 9.4 更新
 
 - `GET update.url`（同 9.3 保护规则）→ 探测新版本 → `version` 逐段数字比较 → 替换 `source`。
+- 有新版本时，更新弹窗展示新版本声明的 `update.log`（本次更新说明）；未提供时退回 `description`。
 - 更新保留：`enabled`、`allowFallback`、用户设置值、排序位置。
 - 设置合并规则：同 `key` 同 `type` 保留旧值；`type` 变化重置为 `default`；schema 删除的 key 丢弃。
 - `changelogUrl` 存在时详情页展示“查看更新日志”。
-- `update.url` 统一使用 GitHub raw 地址
+- `update.url` 必须是可公开直链的 `https` `.js` 地址。仓库默认约定使用 GitHub raw
   （`https://raw.githubusercontent.com/<owner>/<repo>/refs/heads/main/dist/<file>.js`），
-  不使用 gh-proxy 等加速代理。
+  也可以换成自建对象存储等地址，但不能依赖需要鉴权或会插入中间页的域名。
 
 ## 10. 构建规范
 
-**运行时**：modules/quickjs_engine 内置 **QuickJS-NG 0.14.0**（`native/CMakeLists.txt` 的 `CONFIG_VERSION="ng-0.14.0"`）。
+**运行时**：packages/quickjs_engine 内置 **QuickJS-NG 0.14.0**（`native/CMakeLists.txt` 的 `CONFIG_VERSION="ng-0.14.0"`）。
 
 **构建目标**：esbuild 固定如下配置：
 
@@ -521,35 +542,50 @@ await build({
 | lib/features/plugins/runtime/pomelo_plugin_runtime.dart | v1 分支：14 方法参数对象化，`Page<T>` 与实体映射到内部模型 |
 | lib/features/plugins/domain/plugin_record.dart | 新增 9.2 节字段 |
 | lib/features/plugins/data/plugin_repository.dart | 校验后落库；`update.url` 检查更新；v1 不做平台名推断 |
-| lib/features/plugins/domain/track_origin.dart + source_keys.dart | 按 identity 规则打标记；删除 v1 的平台推断，保留 legacy 推断不动 |
+| `lib/shared/models/track.dart`（`identity`/`pluginId`/`sourceKey` 字段）+ `lib/features/plugins/compat/track_adapter.dart` + `domain/source_keys.dart` | 按 identity 规则在兼容层打标记；删除 v1 的平台推断，保留 legacy 推断不动 |
 | 搜索聚合 / play_queue / 收藏 | 去重 key 换成第 8 节 identity 函数（单一工具方法） |
-| lib/features/plugins/presentation/plugin_manager_screen.dart | `PM V1` / `MusicFree` / `LX` 徽章；安装预览弹窗；详情页展示 sources/capabilities/homepage；设置表单按 schema 渲染 |
+| lib/features/plugins/presentation/plugin_manager_screen.dart | `PM` / `MusicFree` / `LX` 徽章；安装预览弹窗；详情页展示 sources/capabilities/homepage；设置表单按 schema 渲染 |
 | lib/features/playback/application/player_actions.dart | 按 `error.code` 分流兜底；owner-first 逻辑沿用 |
-| lib/features/home/presentation/home_sections.dart | 榜单按 `TopListGroup` 分组渲染；新增「为你推荐」区块消费可选方法 `getRecommend` |
+| lib/features/home/presentation/home_sections.dart | 榜单按 `TopListGroup` 分组渲染；「为你推荐」区块消费 `getRecommend`，按其分组逐组渲染 |
 | lib/features/plugins/presentation/toplists_screen.dart | 榜单页按分组渲染 |
 | docs/plugin-template.js | 改为指向本文档的占位说明 |
 
-## 12. 模板项目 pomelo-plugin
+## 12. 模板项目 packages/pomelo-plugin
 
 > 该目录是**独立仓库**，不纳入主项目版本管理（主仓库 `.gitignore` 已排除）。
-> 本地开发时检出到 `pomelo-plugin` 即可。
+> 本地开发时检出到 `packages/pomelo-plugin` 即可。
 
 ```text
-pomelo-plugin/
-├── package.json          # build / test；"pm": { "apiVersion": 1 }
+packages/pomelo-plugin/
+├── package.json          # build / check / test / host；"pm": { "apiVersion": 1 }
 ├── tsconfig.json
 ├── src/
 │   ├── index.ts          # 示例插件：搜索 + 取链 + 歌词
 │   ├── types.ts          # ctx / Page / Track / Setting 等类型
 │   └── manifest.ts       # 声明对象（可选拆分）
-├── scripts/build.mjs     # esbuild 配置（第 10 节）
+├── host/
+│   └── index.mjs         # 宿主模拟环境：ctx.http / crypto / cache / storage / auth 续期
+├── scripts/
+│   ├── build.mjs         # esbuild 配置（第 10 节）
+│   ├── check.mjs         # 单插件自检：声明 / 能力 / 更新地址 / 音质档位
+│   └── run.mjs           # CLI：在 Node 里直接调用插件方法
 ├── test/
-│   ├── mock-ctx.mjs      # 作者单测用 ctx mock（http 录制、cache Map、settings 注入）
+│   ├── mock-ctx.mjs      # 轻量 ctx mock（http 路由、cache Map、settings 注入）
+│   ├── host.test.mjs     # 宿主模拟环境的契约测试
 │   └── plugin.test.mjs
 └── README.md             # 从 clone 到装进 App 的完整步骤
 ```
 
-- 不是 Dart 包，不进 `pubspec.yaml`；modules/PATCHES.md 开头注明它是独立仓库的工具项目。
+- 不是 Dart 包，不进 `pubspec.yaml`；packages/PATCHES.md 开头注明它是独立仓库的工具项目。
+- 独立验证：`host/` 提供与宿主同形（见第 5 节）的 `ctx`，插件可以脱离 App 跑真实接口：
+  `node scripts/run.mjs dist/kugou.js search '{"query":"晴天","type":"music","page":1}'`。
+- 自检按插件粒度执行：`node scripts/check.mjs dist/kugou.js` 只校验这一个产物；
+  `npm run check:demo` / `check:kugou` / `check:kugou-concept` 是对应插件的快捷入口，
+  `npm run check:all` 才扫描 `dist/` 全部产物。
+- 动态自检：`node scripts/check.mjs dist/kugou.js --live [--delay 800] [--auth auth.json]`，
+  按 `capabilities` 声明顺序真实调用（搜索→取链→歌词→榜单→推荐→歌单→歌手→专辑），
+  每次调用间隔 `--delay` 毫秒防限流。未登录时受限方法记 skip，`reportPlay` 需 `--allow-write`，
+  登录方法固定跳过；失败（非 skip）会以非零退出码结束。
 - Flutter 侧 `test/plugins/pm_template_contract_test.dart`：用真实 `PomeloPluginRuntime` 加载模板 `dist/plugin.js`，断言声明解析、搜索、取链通过；模板未检出或未构建时自动跳过。
 - 模板仓库 CI：`npm ci → npm run build → npm test`。需要跑 Dart 契约测试时，先检出模板仓库再执行 `flutter test`。
 
@@ -557,12 +593,12 @@ pomelo-plugin/
 
 | 类型 | 识别 | 处理 |
 |---|---|---|
-| PM v1 | 捕获到 `pm.definePlugin` | 本规范 |
+| PM | 捕获到 `pm.definePlugin` | 本规范 |
 | MusicFree | 无 `pm.definePlugin`，`module.exports` 有函数 | docs/compat/musicfree.md，原样保留 |
 | LX | `lx.send('inited')` | docs/compat/lx.md，原样保留 |
 
 - 现有 13 个自有插件与 LX 脚本不迁移、不受影响。
-- legacy 兼容层中的平台名推断逻辑保持不动；PM v1 不引入任何平台相关内容。
+- legacy 兼容层中的平台名推断逻辑保持不动；PM 不引入任何平台相关内容。
 - 三轨长期并存，统一落在同一 `PluginRecord` 模型。
 
 ## 14. 验收标准
@@ -572,11 +608,11 @@ pomelo-plugin/
 3. 两个声明同一 shared key 的插件，搜索结果按 identity 合并、队列去重生效。
 4. 老 MusicFree / LX 插件行为与改动前完全一致。
 5. `flutter analyze` 无告警，契约测试与全部单测通过。
-6. 插件返回 `TopListGroup[]` 时首页与榜单页按组展示；实现 `getRecommend` 的插件在首页出现「为你推荐」区块。
+6. 插件返回 `TopListGroup[]` 时首页与榜单页按组展示；实现 `getRecommend` 的插件在首页出现推荐区块，返回扁平 `Sheet[]` 兜底为一个「为你推荐」区块，返回 `RecommendGroup[]` 时逐组展示。
 
 ## 15. 实施顺序
 
-1. 本文档 + `pomelo-plugin`（不动宿主，先能产出合法插件）。
+1. 本文档 + `packages/pomelo-plugin`（不动宿主，先能产出合法插件）。
 2. `pm` 注入、`definePlugin` 捕获、`PomeloDefinition` 校验。
 3. ctx 桥 + v1 调用的 14 个方法适配。
 4. 安装校验、设置表单、徽章、错误码分流、identity 去重。

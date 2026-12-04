@@ -29,7 +29,7 @@ npm test          # 用 mock ctx 跑声明与基础能力
    - `Track.duration` 单位秒；
    - 歌词一律 LRC 文本。
 3. 只把真正实现的方法写进 `capabilities`，宿主只开放声明过的入口。
-4. 网络请求一律走 `ctx.http`；临时数据放 `ctx.cache`；失败用 `ctx.error(code, msg)`。
+4. 网络请求一律走 `ctx.http`；临时数据放 `ctx.cache`，需要跨重启保留的数据放 `ctx.storage`；失败用 `ctx.error(code, msg)`。
    初始化不要放顶层副作用，放到首次调用里并缓存（见规范第 7 节）。
 
 ## 内置示例：酷狗音乐 / 酷狗概念版
@@ -71,9 +71,55 @@ npm run test:kugou      # 构建并用 mock ctx 跑单测
 - 升版本时必须同时更新同文件 `update.log`（本次更新说明）。宿主检测到新版本后，
   会在更新弹窗里把这段说明展示给用户。
 - 禁止只改代码不升版本、不写更新说明；发布 `dist/` 前先确认版本与 `update.log` 已同步。
-- 插件的 `update.url` 统一使用 GitHub raw 地址
+- 插件的 `update.url` 必须是可公开直链的 `https` `.js` 地址。仓库默认约定用 GitHub raw
   （`https://raw.githubusercontent.com/<owner>/<repo>/refs/heads/main/dist/<file>.js`），
-  不使用 gh-proxy 等加速代理，避免多一层不可控的中间服务。
+  也可以用自建对象存储；不要用 gh-proxy 这类会插入中间页的代理。
+- 发布前先跑对应插件的自检：`npm run check:demo` / `check:kugou` / `check:kugou-concept`，
+  或直接 `node scripts/check.mjs dist/<file>.js`。校验声明字段、id/版本格式、音质档位、
+  `update.log`、`capabilities` 与真实导出是否一致、登录声明是否完整。CI 里也应跑这一条。
+
+## 独立开发（不读宿主源码）
+
+本仓库自带规范、类型、构建脚本、宿主模拟环境与自检命令，目标是**不打开 Pomelo 仓库**也能写出并验证插件：
+
+- 契约：[docs/plugin-format.md](docs/plugin-format.md)，字段、方法签名、登录流程、错误码、更新规则都在里面。
+- 类型：`src/types.ts`（`PluginCtx` / `PluginConfig` / `Track` / `Page` 等），新建插件直接 `import type`。
+- 构建：`node scripts/build.mjs <目录名>`，固定 es2020 / iife / 单文件，产物在 `dist/`。
+- 宿主模拟环境：[host/index.mjs](host/index.mjs)。加载 `dist` 产物后直接调用任意方法，`ctx` 与宿主同形：
+  `http`（axios 风格 `get/post/request`，统一返回 `{ status, headers, data }`，params 拼 query、20s 超时、5MB 上限、不按状态码抛错、`redirect` 可设 `manual`、`set-cookie` 为数组）、
+  `crypto`（MD5 / SHA-1 / AES-CBC/ECB / RSA PKCS#1）、`cache`（按插件 id 隔离 + TTL）、
+  `storage`（持久化 KV，默认内存，传 `storagePath` 时落盘）、
+  `auth` 与 `AUTH_EXPIRED → loginRefresh → 重试一次`。
+- 命令行：`node scripts/run.mjs <file> <method> '<json>' [--settings file] [--auth file] [--verbose]`，例如：
+
+  ```bash
+  npm run host -- dist/kugou.js search '{"query":"晴天","type":"music","page":1}'
+  npm run host -- dist/kugou.js getMediaSource '{"track":{...},"quality":"320k"}' --auth auth.json --verbose
+  ```
+
+- 自检：`node scripts/check.mjs dist/<file>.js` 一次只校验一个插件。
+- 动态自检：`node scripts/check.mjs dist/<file>.js --live`。按 `capabilities` 的声明顺序真实调用接口，
+  每次调用间隔 `--delay`（默认 800ms）防限流；未登录时受限方法记 skip，`reportPlay` 需 `--allow-write`，
+  登录方法固定跳过。已登录想验证会员取链时加 `--auth auth.json`。
+- 单测：`test/mock-ctx.mjs`（轻量路由 mock）与 `test/host.test.mjs`（宿主环境契约）。
+  宿主环境用 `node --test test/host.test.mjs` 或 `npm test` 验证。
+
+推荐流程：`npm run build` → `npm run check:<plugin>` → `node --test` → `npm run check:<plugin> -- --live` 跑真实接口 → 安装到 App 用账号实测。
+
+## 常见坑
+
+- **音质档位**：PM 插件收到的是 `128k` / `320k` / `flac` / `flac24bit`，不是 MusicFree 的
+  `low` / `standard` / `high` / `super`，不要再做那套映射。
+- **时长单位**：`Track.duration` 是**秒**；接口返回毫秒时要 `/1000`。
+- **歌手字段**：用 `artists: string[]`，不是 `artist` / `singer`；专辑用 `album` 对象。
+- **登录态静默**：未登录时列表类方法返回空数组或省略条目即可，不要在
+  `getRecommend` / `getTopLists` 里抛 `AUTH_REQUIRED`。只有 `getMediaSource`、
+  `getLyric` 这类用户明确操作的方法才适合抛。
+- **凭证失效**：接口返回 token 失效时抛 `ctx.error('AUTH_EXPIRED', ...)`，宿主会调用
+  `loginRefresh` 换新凭证并重试一次；不要自己清空凭证或把用户踢回登录页。
+- **缓存键**：`ctx.cache` 已按插件 id 隔离，不需要自己加前缀；缓存的 TTL 用毫秒。需要跨重启保留的数据（如游标、最近一次选择）用 `ctx.storage`，它写入即落盘，同样按插件隔离。
+- **能力声明**：`capabilities` 必须与导出方法一致；宿主展示能力时以实际导出为准，
+  漏写会导致声明与实际不一致（`npm run check` 会报错）。
 
 ## 安装到 App
 
@@ -88,8 +134,12 @@ src/index.ts        # 模板插件实现与声明
 src/kugou/          # 酷狗音乐（标准版平台参数）：index / api / crypto
 src/kugou-concept/  # 酷狗概念版（lite 平台参数）：index / api / crypto
 docs/plugin-format.md  # PM v1 插件规范
+host/index.mjs      # 宿主模拟环境（ctx.http / crypto / cache / storage / auth 续期）
 scripts/build.mjs   # esbuild 配置（es2020 / iife / 单文件），支持 `build.mjs <name>`
-test/mock-ctx.mjs   # 作者单测用 ctx mock
+scripts/check.mjs   # 单插件自检：声明 / 能力 / 更新地址 / 音质档位
+scripts/run.mjs     # CLI：在 Node 里直接调用插件方法
+test/mock-ctx.mjs   # 轻量单测 ctx mock（路由表 + cache Map）
+test/host.test.mjs  # 宿主模拟环境的契约测试
 test/plugin.test.mjs
 test/kugou.test.mjs
 ```

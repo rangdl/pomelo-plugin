@@ -66,11 +66,18 @@ function getDevice(): DeviceInfo {
   return device;
 }
 
+/** ctx.auth 的实际结构是 { credentials, profile, loggedAt }；兼容平铺凭证的测试宿主。 */
+function authValue(ctx: PluginCtx): AnyRecord {
+  const auth = (ctx.auth || null) as AnyRecord | null;
+  if (!auth) return {};
+  return (auth.credentials as AnyRecord) || auth;
+}
+
 function readSetting(ctx: PluginCtx, key: string): string {
   let value = ctx.settings[key];
   // 登录凭证由宿主托管在 ctx.auth，优先从设置读取、缺失时回落到凭证。
-  if ((value === undefined || value === null) && ctx.auth) {
-    value = (ctx.auth as AnyRecord)[key];
+  if (value === undefined || value === null) {
+    value = authValue(ctx)[key];
   }
   if (typeof value === 'string') return value.trim();
   if (value === undefined || value === null) return '';
@@ -154,10 +161,15 @@ async function kgRequest(ctx: PluginCtx, options: KgOptions): Promise<any> {
     timeout: options.timeout || 20000,
   };
 
-  const response =
+  const res =
     options.method === 'POST'
-      ? await ctx.http.postJson(url, options.data, httpOptions)
-      : await ctx.http.getJson(url, httpOptions);
+      ? await ctx.http.post(url, options.data, httpOptions)
+      : await ctx.http.get(url, httpOptions);
+  // 宿主 http 不再按状态码抛错，这里维持“上游失败即抛”的业务语义。
+  if (res.status < 200 || res.status >= 300) {
+    throw ctx.error('UPSTREAM_ERROR', `酷狗接口 HTTP ${res.status}`, { retryable: true });
+  }
+  const response = res.data;
 
   if (response && typeof response === 'object') {
     const status = (response as AnyRecord).status;
@@ -172,6 +184,130 @@ async function kgRequest(ctx: PluginCtx, options: KgOptions): Promise<any> {
     }
   }
   return response;
+}
+
+// ---------- 概念版每日 VIP ----------
+
+const VIP_DAY_KEY = 'vipDay';
+const VIP_NOTE_KEY = 'vipNote';
+const VIP_AT_KEY = 'vipClaimedAt';
+
+/** 酷狗的“一天”按中国时区算。 */
+function todayCN(): string {
+  return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function autoDailyVipEnabled(ctx: PluginCtx): boolean {
+  const raw = ctx.settings.autoDailyVip;
+  return raw === true || raw === 1 || raw === '1' || raw === 'true';
+}
+
+/**
+ * kugouvip 的 POST 要求参数全部拼在 query、body 为空串，并带表单 Content-Type。
+ * 签名按“排序后的 query + 空 body”计算，不能复用 kgRequest 的 JSON 默认行为。
+ */
+async function kgForm(
+  ctx: PluginCtx,
+  baseURL: string,
+  path: string,
+  params: AnyRecord,
+): Promise<AnyRecord> {
+  const dev = getDevice();
+  const clienttime = Math.floor(Date.now() / 1000);
+  const query: AnyRecord = {
+    dfid: dev.dfid,
+    mid: dev.mid,
+    uuid: '-',
+    appid: APPID,
+    clientver: CLIENTVER,
+    clienttime,
+    ...params,
+  };
+
+  const token = readSetting(ctx, 'token');
+  const userid = readSetting(ctx, 'userid');
+  if (token) query.token = token;
+  if (userid) query.userid = userid;
+  query.signature = signatureAndroid(query, '');
+
+  const clean = cleanParams(query);
+  const qs = Object.keys(clean)
+    .map((key) => `${encodeURIComponent(key)}=${encodeURIComponent(String(clean[key]))}`)
+    .join('&');
+
+  const res = await ctx.http.post<AnyRecord>(`${baseURL}${path}?${qs}`, '', {
+    headers: {
+      'User-Agent': ANDROID_UA,
+      'Content-Type': 'application/x-www-form-urlencoded',
+      dfid: String(clean.dfid),
+      mid: String(clean.mid),
+      clienttime: String(clienttime),
+    },
+    timeout: 20000,
+  });
+
+  const body = res.data;
+  if (body && typeof body === 'object') {
+    const code = Number(body.error_code || body.errcode || body.err_code || 0);
+    if (body.status === 0 || (code && code !== 200)) {
+      const message = String(body.msg || body.error || '酷狗接口返回失败');
+      throw ctx.error('UPSTREAM_ERROR', `${code || 'status=0'} ${message}`, { retryable: true });
+    }
+  }
+  return body || {};
+}
+
+let vipTask: Promise<string> | null = null;
+
+/**
+ * 概念版每日免费听歌 VIP。仅在插件设置 autoDailyVip 打开、且已登录时执行。
+ * 单次运行实例内按日期去重；跨启动的重复请求由服务端 131001 兜底，不会重复到账。
+ */
+export async function claimDailyVip(ctx: PluginCtx): Promise<string> {
+  if (!autoDailyVipEnabled(ctx)) return '';
+  if (!readSetting(ctx, 'token') || !readSetting(ctx, 'userid')) return '';
+
+  const day = todayCN();
+  if (ctx.cache.get<string>(VIP_DAY_KEY) === day) {
+    return ctx.cache.get<string>(VIP_NOTE_KEY) || '';
+  }
+  if (vipTask) return vipTask;
+
+  vipTask = (async () => {
+    let note = '今日免费 VIP 已领取';
+    try {
+      await kgForm(ctx, 'https://kugouvip.kugou.com', '/youth/v1/recharge/receive_vip_listen_song', {
+        source_id: 90139,
+        receive_day: day,
+      });
+    } catch (error) {
+      const message = String((error as Error)?.message || error);
+      note = /131001/.test(message) ? '今日免费 VIP 已领取过' : message;
+    }
+
+    try {
+      await kgForm(ctx, 'https://kugouvip.kugou.com', '/youth/v1/listen_song/upgrade_vip_reward', {
+        kugouid: Number(readSetting(ctx, 'userid')),
+        ad_type: 1,
+      });
+    } catch (error) {
+      ctx.log.warn('概念版 VIP 奖励领取失败', String(error));
+    }
+
+    const claimedAt = new Date().toISOString();
+    ctx.cache.set(VIP_DAY_KEY, day, 24 * 60 * 60 * 1000);
+    ctx.cache.set(VIP_NOTE_KEY, note, 24 * 60 * 60 * 1000);
+    // 只在本运行实例内可见；宿主目前没有跨启动的持久化存储。
+    ctx.cache.set(VIP_AT_KEY, claimedAt, 24 * 60 * 60 * 1000);
+    ctx.log.info(`概念版每日 VIP：${note}（${claimedAt}）`);
+    return note;
+  })();
+
+  try {
+    return await vipTask;
+  } finally {
+    vipTask = null;
+  }
 }
 
 // ---------- 归一化工具 ----------
@@ -193,6 +329,11 @@ function toNumber(value: any): number | undefined {
 
 function toText(value: any): string {
   return value === undefined || value === null ? '' : String(value);
+}
+
+/** 搜索接口会给命中词包 `<em>`，展示层只要纯文本。 */
+function plainText(value: any): string {
+  return toText(value).replace(/<\/?[^>]+>/g, '').trim();
 }
 
 /** 酷狗评论时间："2026-01-12 19:23:34" 或秒/毫秒时间戳，统一转为 unix 秒。 */
@@ -257,10 +398,10 @@ function normalizeTrack(raw: any): Track | null {
   if (!hash && albumAudioId === undefined) return null;
 
   // `name` 是歌单/历史接口的曲名字段；放在最后，避免覆盖搜索接口的同名字段。
-  let title = toText(pick(raw, ['SongName', 'songname', 'song_name', 'FileName', 'filename', 'name']));
+  let title = plainText(pick(raw, ['SongName', 'songname', 'song_name', 'FileName', 'filename', 'name']));
   let artists = splitArtists(
     pick(raw, ['SingerName', 'singername', 'authors', 'author_name', 'singer', 'singerinfo']),
-  );
+  ).map((name) => plainText(name));
 
   if (artists.length === 0 && title.includes(' - ')) {
     const pieces = title.split(' - ');
@@ -271,8 +412,8 @@ function normalizeTrack(raw: any): Track | null {
   }
 
   const albumName =
-    toText(pick(raw, ['AlbumName', 'album_name', 'albumname'])) ||
-    toText(pick(raw?.albuminfo, ['name', 'album_name']));
+    plainText(pick(raw, ['AlbumName', 'album_name', 'albumname'])) ||
+    plainText(pick(raw?.albuminfo, ['name', 'album_name']));
 
   // `timelen` 是毫秒；`Duration` / `duration` 已是秒，规范要求秒。
   const msDuration = toNumber(pick(raw, ['timelen', 'Timelen', 'timeLength']));
@@ -375,7 +516,7 @@ export async function search(
 }
 
 async function searchMusic(ctx: PluginCtx, query: string, page: number): Promise<Page<Track>> {
-  const response = await ctx.http.getJson('https://songsearch.kugou.com/song_search_v2', {
+  const response = (await ctx.http.get('https://songsearch.kugou.com/song_search_v2', {
     params: {
       keyword: query,
       page,
@@ -391,7 +532,7 @@ async function searchMusic(ctx: PluginCtx, query: string, page: number): Promise
       sver: 5,
     },
     headers: { 'User-Agent': WEB_UA, Referer: 'https://www.kugou.com/' },
-  });
+  })).data;
   const data = response?.data ?? {};
   const list = Array.isArray(data.lists) ? data.lists : [];
   const items = mapTracks(list);
@@ -403,10 +544,10 @@ async function searchMusic(ctx: PluginCtx, query: string, page: number): Promise
 
 async function searchArtists(ctx: PluginCtx, query: string, page: number): Promise<Page<Artist>> {
   const pageSize = 20;
-  const response = await ctx.http.getJson('http://mobilecdn.kugou.com/api/v3/search/singer', {
+  const response = (await ctx.http.get('http://mobilecdn.kugou.com/api/v3/search/singer', {
     params: { format: 'json', keyword: query, page, pagesize: pageSize, showtype: 1 },
     headers: { 'User-Agent': WEB_UA },
-  });
+  })).data;
   // 该接口成功时 data 直接是数组，与其它搜索接口的 { info: [] } 不同。
   const list = Array.isArray(response?.data)
     ? response.data
@@ -434,10 +575,10 @@ async function searchArtists(ctx: PluginCtx, query: string, page: number): Promi
 
 async function searchAlbums(ctx: PluginCtx, query: string, page: number): Promise<Page<Album>> {
   const pageSize = 20;
-  const response = await ctx.http.getJson('http://mobilecdn.kugou.com/api/v3/search/album', {
+  const response = (await ctx.http.get('http://mobilecdn.kugou.com/api/v3/search/album', {
     params: { format: 'json', keyword: query, page, pagesize: pageSize },
     headers: { 'User-Agent': WEB_UA },
-  });
+  })).data;
   const data = response?.data ?? {};
   const list = Array.isArray(data.info) ? data.info : [];
   const items: Album[] = [];
@@ -447,7 +588,7 @@ async function searchAlbums(ctx: PluginCtx, query: string, page: number): Promis
     if (id === undefined) continue;
     items.push({
       id: String(id),
-      title: toText(pick(raw, ['albumname', 'album_name', 'title'])),
+      title: plainText(pick(raw, ['albumname', 'album_name', 'title'])),
       artists: splitArtists(pick(raw, ['singer', 'singername', 'author'])),
       cover: fixCover(pick(raw, ['imgurl', 'cover'])),
       publishDate: toText(pick(raw, ['publishtime', 'publish_time'])).slice(0, 10) || undefined,
@@ -462,10 +603,10 @@ async function searchAlbums(ctx: PluginCtx, query: string, page: number): Promis
 
 async function searchSheets(ctx: PluginCtx, query: string, page: number): Promise<Page<Sheet>> {
   const pageSize = 20;
-  const response = await ctx.http.getJson('http://mobilecdn.kugou.com/api/v3/search/special', {
+  const response = (await ctx.http.get('http://mobilecdn.kugou.com/api/v3/search/special', {
     params: { format: 'json', keyword: query, page, pagesize: pageSize, showtype: 1 },
     headers: { 'User-Agent': WEB_UA },
-  });
+  })).data;
   const data = response?.data ?? {};
   const list = Array.isArray(data.info) ? data.info : [];
   const items: Sheet[] = [];
@@ -475,7 +616,7 @@ async function searchSheets(ctx: PluginCtx, query: string, page: number): Promis
     if (id === undefined) continue;
     items.push({
       id: String(id),
-      title: toText(pick(raw, ['specialname', 'special_name', 'title'])),
+      title: plainText(pick(raw, ['specialname', 'special_name', 'title'])),
       cover: fixCover(pick(raw, ['imgurl', 'cover'])),
       creator: toText(pick(raw, ['nickname', 'creator'])) || undefined,
       trackCount: toNumber(pick(raw, ['songcount', 'song_count'])),
@@ -557,10 +698,10 @@ async function postLogin(
   const query = Object.keys(params)
     .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(params[k]))}`)
     .join('&');
-  const response = await ctx.http.postJson(`${url}?${query}`, dataMap, {
+  const response = (await ctx.http.post(`${url}?${query}`, dataMap, {
     headers: { ...loginHeaders(params), ...extraHeaders },
     timeout: 20000,
-  });
+  })).data;
   return response ?? {};
 }
 
@@ -624,11 +765,11 @@ async function startQrLogin(ctx: PluginCtx): Promise<LoginResult> {
     srcappid: SRCAPPID,
   };
   params.signature = signatureWeb(params);
-  const response = await ctx.http.getJson(`${LOGIN_BASE}/v2/qrcode`, {
+  const response = (await ctx.http.get(`${LOGIN_BASE}/v2/qrcode`, {
     params,
     headers: { 'User-Agent': ANDROID_UA },
     timeout: 20000,
-  });
+  })).data;
   const key = toText(response?.data?.qrcode);
   if (!key) throw ctx.error('UPSTREAM_ERROR', '未获取到登录二维码');
   const image = toText(response?.data?.qrcode_img);
@@ -655,11 +796,11 @@ async function pollQrLogin(ctx: PluginCtx, session: string): Promise<LoginResult
     dev: getDevice().dev,
   };
   query.signature = signatureWeb(query);
-  const response = await ctx.http.getJson(`${LOGIN_BASE}/v2/get_userinfo_qrcode`, {
+  const response = (await ctx.http.get(`${LOGIN_BASE}/v2/get_userinfo_qrcode`, {
     params: query,
     headers: { 'User-Agent': ANDROID_UA },
     timeout: 20000,
-  });
+  })).data;
   const data = response?.data ?? {};
   const status = toNumber(data.status);
   if (status === 4) {
@@ -1264,14 +1405,14 @@ async function fetchAuthUrl(
       const query = Object.keys(params)
         .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(params[k]))}`)
         .join('&');
-      const response = await ctx.http.getJson(`https://gateway.kugou.com/tracker/v5/url?${query}`, {
+      const response = (await ctx.http.get(`https://gateway.kugou.com/tracker/v5/url?${query}`, {
         headers: Object.assign({}, AUTH_HEADERS, {
           dfid,
           mid: dev.mid,
           clienttime: String(clienttime),
         }),
         timeout: 20000,
-      });
+      })).data;
       const source = extractAuthSource(response, quality);
       if (source) return source;
     }
@@ -1309,7 +1450,7 @@ async function fetchUserAuth(ctx: PluginCtx): Promise<string> {
     const query = Object.keys(params)
       .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(params[k]))}`)
       .join('&');
-    const response = await ctx.http.getJson(`https://gateway.kugou.com/v1/user_verify?${query}`, {
+    const response = (await ctx.http.get(`https://gateway.kugou.com/v1/user_verify?${query}`, {
       headers: Object.assign({}, AUTH_HEADERS, {
         'x-router': 'trackercdngz.kugou.com',
         dfid,
@@ -1317,7 +1458,7 @@ async function fetchUserAuth(ctx: PluginCtx): Promise<string> {
         clienttime: String(clienttime),
       }),
       timeout: 20000,
-    });
+    })).data;
     const auth = toText(response?.data?.auth);
     if (auth) {
       ctx.cache.set('kg:user_auth', auth, 30 * 60 * 1000);
@@ -1361,7 +1502,7 @@ async function fetchSongAuth(
     const query = Object.keys(params)
       .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(params[k]))}`)
       .join('&');
-    const response = await ctx.http.getJson(`https://gateway.kugou.com/v1/authorization?${query}`, {
+    const response = (await ctx.http.get(`https://gateway.kugou.com/v1/authorization?${query}`, {
       headers: Object.assign({}, AUTH_HEADERS, {
         'x-router': 'trackercdngz.kugou.com',
         dfid,
@@ -1369,7 +1510,7 @@ async function fetchSongAuth(
         clienttime: String(clienttime),
       }),
       timeout: 20000,
-    });
+    })).data;
     const auth = toText(response?.data?.auth);
     if (!auth) {
       throwIfAuthExpired(ctx, response, '/v1/authorization');
@@ -1446,14 +1587,14 @@ async function fetchV5Url(ctx: PluginCtx, extra: AnyRecord, quality: string): Pr
     const query = Object.keys(params)
       .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(params[k]))}`)
       .join('&');
-    const response = await ctx.http.getJson(`https://gateway.kugou.com/v5/url?${query}`, {
+    const response = (await ctx.http.get(`https://gateway.kugou.com/v5/url?${query}`, {
       headers: Object.assign({}, TRACKER_HEADERS, {
         dfid,
         mid: dev.mid,
         clienttime: String(clienttime),
       }),
       timeout: 20000,
-    });
+    })).data;
     const url = toText(response?.url);
     if (!url) return null;
     return {
@@ -1475,7 +1616,7 @@ async function fetchSongInfo(ctx: PluginCtx, hash: string): Promise<AnyRecord | 
   try {
     const token = readSetting(ctx, 'token');
     const userid = readSetting(ctx, 'userid');
-    const response = await ctx.http.getJson('https://m.kugou.com/app/i/getSongInfo.php', {
+    const response = (await ctx.http.get('https://m.kugou.com/app/i/getSongInfo.php', {
       params: {
         cmd: 'playInfo',
         hash: hash.toLowerCase(),
@@ -1484,7 +1625,7 @@ async function fetchSongInfo(ctx: PluginCtx, hash: string): Promise<AnyRecord | 
       },
       headers: { 'User-Agent': WEB_UA, Referer: 'https://www.kugou.com/' },
       timeout: 20000,
-    });
+    })).data;
     return response && typeof response === 'object' ? response : null;
   } catch (error) {
     ctx.log.warn('getSongInfo 请求失败', String(error));
@@ -1588,7 +1729,7 @@ export async function getLyric(
   const keyword = `${params.track.title} - ${(params.track.artists || []).join(',')}`;
   const duration = Math.round((params.track.duration ?? 0) * 1000);
 
-  const searchResponse = await ctx.http.getJson('https://lyrics.kugou.com/search', {
+  const searchResponse = (await ctx.http.get('https://lyrics.kugou.com/search', {
     params: {
       ver: 1,
       man: 'yes',
@@ -1600,13 +1741,13 @@ export async function getLyric(
       charset: 'utf8',
     },
     headers: { 'User-Agent': WEB_UA, Referer: 'https://www.kugou.com/' },
-  });
+  })).data;
 
   const candidates = Array.isArray(searchResponse?.candidates) ? searchResponse.candidates : [];
   if (candidates.length === 0) return '';
   const candidate = candidates[0];
 
-  const downloadResponse = await ctx.http.getJson('https://lyrics.kugou.com/download', {
+  const downloadResponse = (await ctx.http.get('https://lyrics.kugou.com/download', {
     params: {
       ver: 1,
       client: 'pc',
@@ -1616,7 +1757,7 @@ export async function getLyric(
       charset: 'utf8',
     },
     headers: { 'User-Agent': WEB_UA },
-  });
+  })).data;
 
   if (typeof downloadResponse?.content !== 'string' || !downloadResponse.content) return '';
   return base64DecodeUtf8(downloadResponse.content);
@@ -1625,10 +1766,10 @@ export async function getLyric(
 // ---------- 榜单 ----------
 
 export async function getTopLists(ctx: PluginCtx): Promise<TopListGroup[]> {
-  const response = await ctx.http.getJson('http://mobilecdn.kugou.com/api/v3/rank/list', {
+  const response = (await ctx.http.get('http://mobilecdn.kugou.com/api/v3/rank/list', {
     params: { version: 9108, plat: 0, page: 1, pagesize: 100 },
     headers: { 'User-Agent': WEB_UA },
-  });
+  })).data;
   const data = response?.data ?? {};
   const list = Array.isArray(data.info) ? data.info : Array.isArray(data.list) ? data.list : [];
   const items: TopList[] = [];
@@ -1652,7 +1793,7 @@ export async function getTopListDetail(
 ): Promise<Page<Track>> {
   const page = Math.max(1, toNumber(params.page) || 1);
   const pageSize = 100;
-  const response = await ctx.http.getJson('http://mobilecdn.kugou.com/api/v3/rank/song', {
+  const response = (await ctx.http.get('http://mobilecdn.kugou.com/api/v3/rank/song', {
     params: {
       rankid: params.topList?.id,
       page,
@@ -1663,7 +1804,7 @@ export async function getTopListDetail(
       tag: 'em',
     },
     headers: { 'User-Agent': WEB_UA },
-  });
+  })).data;
   const data = response?.data ?? {};
   const list = Array.isArray(data.info) ? data.info : findTrackArray(data);
   const items = mapTracks(list);
@@ -1771,6 +1912,14 @@ async function fetchCollectionTracks(
 }
 
 export async function getRecommend(ctx: PluginCtx): Promise<RecommendGroup[]> {
+  // 首页推荐是每次启动后必经的入口，用它作为“启动时机”的近似触发点。
+  // 设置关闭、未登录、当天已试过都会直接返回，不影响推荐本身。
+  try {
+    await claimDailyVip(ctx);
+  } catch (error) {
+    ctx.log.warn('概念版每日 VIP 领取失败', String(error));
+  }
+
   const groups: RecommendGroup[] = [
     {
       title: '每日推荐',
@@ -2028,10 +2177,10 @@ export async function getMusicSheetInfo(
     return fetchCollectionTracks(ctx, id, page);
   }
 
-  const response = await ctx.http.getJson('http://mobilecdn.kugou.com/api/v3/special/song', {
+  const response = (await ctx.http.get('http://mobilecdn.kugou.com/api/v3/special/song', {
     params: { format: 'json', specialid: id, page, pagesize: PAGE_SIZE, total: 1 },
     headers: { 'User-Agent': WEB_UA },
-  });
+  })).data;
   const data = response?.data ?? {};
   const list = Array.isArray(data.info) ? data.info : findTrackArray(data);
   return {
@@ -2051,10 +2200,10 @@ export async function getArtistWorks(
   if (!singerId) return { items: [], hasMore: false };
 
   if (params.type === 'album') {
-    const response = await ctx.http.getJson('http://mobilecdn.kugou.com/api/v3/singer/album', {
+    const response = (await ctx.http.get('http://mobilecdn.kugou.com/api/v3/singer/album', {
       params: { format: 'json', singerid: singerId, page, pagesize: PAGE_SIZE, sort: 1 },
       headers: { 'User-Agent': WEB_UA },
-    });
+    })).data;
     const data = response?.data ?? {};
     const list = Array.isArray(data.info) ? data.info : [];
     const items: Album[] = [];
@@ -2077,10 +2226,10 @@ export async function getArtistWorks(
     };
   }
 
-  const response = await ctx.http.getJson('http://mobilecdn.kugou.com/api/v3/singer/song', {
+  const response = (await ctx.http.get('http://mobilecdn.kugou.com/api/v3/singer/song', {
     params: { format: 'json', singerid: singerId, page, pagesize: PAGE_SIZE, sort: 1 },
     headers: { 'User-Agent': WEB_UA },
-  });
+  })).data;
   const data = response?.data ?? {};
   const list = Array.isArray(data.info) ? data.info : findTrackArray(data);
   return {
@@ -2097,10 +2246,10 @@ export async function getAlbumInfo(
   const albumId = toText(params.album?.id);
   if (!albumId) return { items: [], hasMore: false };
 
-  const response = await ctx.http.getJson('http://mobilecdn.kugou.com/api/v3/album/song', {
+  const response = (await ctx.http.get('http://mobilecdn.kugou.com/api/v3/album/song', {
     params: { format: 'json', albumid: albumId, page, pagesize: PAGE_SIZE, sid: -1 },
     headers: { 'User-Agent': WEB_UA },
-  });
+  })).data;
   const data = response?.data ?? {};
   const list = Array.isArray(data.info) ? data.info : findTrackArray(data);
   return {
@@ -2159,7 +2308,7 @@ export async function getMusicComments(
   // 概念版评论接口：GET gateway/index.php，x-router 指向评论服务，key = MD5(appid+salt+clientver+clienttime)。
   const clienttime = Math.floor(Date.now() / 1000);
   const key = md5(`${COMMENT_APPID}${COMMENT_SALT}${COMMENT_CLIENTVER}${clienttime}`);
-  const response = await ctx.http.getJson('https://gateway.kugou.com/index.php', {
+  const response = (await ctx.http.get('https://gateway.kugou.com/index.php', {
     params: {
       r: 'comments/getCommentWithLike',
       code: 'articulossong',
@@ -2180,7 +2329,7 @@ export async function getMusicComments(
     },
     headers: { 'x-router': COMMENT_ROUTER, 'User-Agent': WEB_UA },
     timeout: 20000,
-  });
+  })).data;
 
   const body = response && typeof response === 'object' ? response : {};
   const list = Array.isArray(body.list) ? body.list : [];

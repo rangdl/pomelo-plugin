@@ -7,8 +7,17 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "build:kugou": "node scripts/build.mjs kugou && node scripts/build.mjs kugou-concept",
-    "test": "node --test test/plugin.test.mjs",
-    "test:kugou": "npm run build:kugou && node --test test/kugou.test.mjs"
+    "check": "node scripts/check.mjs",
+    "check:demo": "npm run build && node scripts/check.mjs dist/plugin.js",
+    "check:kugou": "node scripts/build.mjs kugou && node scripts/check.mjs dist/kugou.js",
+    "check:kugou-concept": "node scripts/build.mjs kugou-concept && node scripts/check.mjs dist/kugou-concept.js",
+    "check:all": "node scripts/check.mjs",
+    "check:live:demo": "npm run build && node scripts/check.mjs dist/plugin.js --live",
+    "check:live:kugou": "node scripts/build.mjs kugou && node scripts/check.mjs dist/kugou.js --live",
+    "check:live:kugou-concept": "node scripts/build.mjs kugou-concept && node scripts/check.mjs dist/kugou-concept.js --live",
+    "host": "node scripts/run.mjs",
+    "test": "npm run build && node --test test/plugin.test.mjs test/host.test.mjs && node scripts/check.mjs dist/plugin.js",
+    "test:kugou": "npm run build:kugou && node --test test/kugou.test.mjs test/host.test.mjs && node scripts/check.mjs dist/kugou.js && node scripts/check.mjs dist/kugou-concept.js"
   },
   "devDependencies": {
     "esbuild": "0.25.12"

@@ -29,13 +29,13 @@ import {
 pm.definePlugin({
   id: 'pm.source.kugou',
   name: '酷狗音乐',
-  version: '1.1.0',
+  version: '1.1.3',
   apiVersion: 1,
   author: 'pomelo',
   description: '酷狗音乐音源：搜索、取链、歌词、榜单、歌单、歌手与专辑、评论、导入',
   update: {
     url: 'https://raw.githubusercontent.com/rangdl/pomelo-plugin/refs/heads/main/dist/kugou.js',
-    log: 'v1.1.0：酷狗音乐改为标准版平台参数（appid 1005），与酷狗概念版拆成两个独立插件；更新地址统一为 GitHub raw。',
+    log: 'v1.1.3：修复宿主 ctx.auth 嵌套结构下的凭证读取；适配 ctx.http 新接口（不再按状态码抛错）。',
   },
   sources: [
     {
