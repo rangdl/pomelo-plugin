@@ -1,0 +1,2270 @@
+// 酷狗音乐接口层。
+// 免签名接口（songsearch / mobilecdn / lyrics）优先，取链与评论走网关签名接口。
+// 端点与签名算法对齐 KuGouMusicApi 与 MusicFree 酷狗插件的实测实现。
+
+import type {
+  Album,
+  Artist,
+  Comment,
+  LoginResult,
+  MediaSource,
+  Page,
+  PluginCtx,
+  RecommendGroup,
+  SearchType,
+  Sheet,
+  Tag,
+  TopList,
+  TopListGroup,
+  Track,
+} from '../types';
+import {
+  base64DecodeUtf8,
+  b64ToHex,
+  hexToB64,
+  hexToDecimal,
+  md5,
+  randomString,
+  signParamsKey,
+  signatureAndroid,
+  signatureWeb,
+} from './crypto';
+
+// 概念版（lite）平台参数，对齐参考项目 platform=lite：appid 3116 / clientver 11440。
+const APPID = 3116;
+const CLIENTVER = 11440;
+// 评论接口走酷狗概念版（lite）的网关参数，签名盐与标准版不同。
+const COMMENT_APPID = 3116;
+const COMMENT_CLIENTVER = 11440;
+const COMMENT_SALT = 'LnT6xpN3khm36zse0QzvmgTZ3waWdRSA';
+const COMMENT_ROUTER = 'm.comment.service.kugou.com';
+const ANDROID_UA = 'Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi';
+const WEB_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36';
+const PAGE_SIZE = 30;
+
+type AnyRecord = Record<string, any>;
+
+type DeviceInfo = { dfid: string; mid: string; dev: string; guid: string; mac: string };
+
+let device: DeviceInfo | null = null;
+
+function getDevice(): DeviceInfo {
+  if (!device) {
+    const hex = randomString(32).toLowerCase();
+    const guid = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+    device = {
+      dfid: randomString(24),
+      // mid 必须由同一个 guid 推导（参考项目 calculateMid），否则设备注册会返回 invalid appid。
+      mid: hexToDecimal(md5(guid)),
+      // 概念版登录体需要 dev（10 位大写）与设备标识，参考项目由服务端随机生成。
+      dev: randomString(10).toUpperCase(),
+      guid,
+      mac: '02:00:00:00:00:00',
+    };
+  }
+  return device;
+}
+
+function readSetting(ctx: PluginCtx, key: string): string {
+  let value = ctx.settings[key];
+  // 登录凭证由宿主托管在 ctx.auth，优先从设置读取、缺失时回落到凭证。
+  if ((value === undefined || value === null) && ctx.auth) {
+    value = (ctx.auth as AnyRecord)[key];
+  }
+  if (typeof value === 'string') return value.trim();
+  if (value === undefined || value === null) return '';
+  return String(value);
+}
+
+function cleanParams(params: AnyRecord): AnyRecord {
+  const out: AnyRecord = {};
+  Object.keys(params).forEach((key) => {
+    const value = params[key];
+    if (value !== undefined && value !== null) out[key] = value;
+  });
+  return out;
+}
+
+type KgOptions = {
+  url: string;
+  method?: 'GET' | 'POST';
+  params?: AnyRecord;
+  data?: unknown;
+  router?: string;
+  baseURL?: string;
+  notSignature?: boolean;
+  headers?: Record<string, string>;
+  timeout?: number;
+};
+
+async function kgRequest(ctx: PluginCtx, options: KgOptions): Promise<any> {
+  const dev = getDevice();
+  const clienttime = Math.floor(Date.now() / 1000);
+  const params: AnyRecord = Object.assign(
+    {
+      dfid: dev.dfid,
+      mid: dev.mid,
+      uuid: '-',
+      appid: APPID,
+      clientver: CLIENTVER,
+      clienttime,
+    },
+    options.params || {},
+  );
+
+  const token = readSetting(ctx, 'token');
+  const userid = readSetting(ctx, 'userid');
+  if (token) params.token = token;
+  if (userid) params.userid = userid;
+
+  const dataString =
+    options.data === undefined || options.data === null
+      ? ''
+      : typeof options.data === 'string'
+        ? options.data
+        : JSON.stringify(options.data);
+
+  if (!options.notSignature && !params.signature) {
+    params.signature = signatureAndroid(params, dataString);
+  }
+
+  const headers: Record<string, string> = {
+    'User-Agent': ANDROID_UA,
+    dfid: String(params.dfid),
+    mid: String(params.mid),
+    clienttime: String(params.clienttime),
+    'kg-rc': '1',
+    'kg-thash': '5d816a0',
+    'kg-rec': '1',
+    'kg-rf': 'B9EDA08A64250DEFFBCADDEE00F8F25F',
+  };
+  if (options.router) headers['x-router'] = options.router;
+  Object.assign(headers, options.headers || {});
+
+  // POST 也把参数拼进 query：宿主 http 层不会序列化 options.params。
+  const clean = cleanParams(params);
+  const query = Object.keys(clean)
+    .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(clean[k]))}`)
+    .join('&');
+  const base = `${options.baseURL || 'https://gateway.kugou.com'}${options.url}`;
+  const url = query ? `${base}${options.url.includes('?') ? '&' : '?'}${query}` : base;
+  const httpOptions = {
+    headers,
+    timeout: options.timeout || 20000,
+  };
+
+  const response =
+    options.method === 'POST'
+      ? await ctx.http.postJson(url, options.data, httpOptions)
+      : await ctx.http.getJson(url, httpOptions);
+
+  if (response && typeof response === 'object') {
+    const status = (response as AnyRecord).status;
+    const errorCode = (response as AnyRecord).error_code;
+    const failed =
+      status === 0 ||
+      (errorCode !== undefined && errorCode !== 0 && errorCode !== '0');
+    if (failed) {
+      const message =
+        String((response as AnyRecord).msg || (response as AnyRecord).error || '') || '酷狗接口返回失败';
+      throw ctx.error('UPSTREAM_ERROR', message, { retryable: true });
+    }
+  }
+  return response;
+}
+
+// ---------- 归一化工具 ----------
+
+function pick(source: any, keys: string[]): any {
+  if (!source || typeof source !== 'object') return undefined;
+  for (let i = 0; i < keys.length; i += 1) {
+    const value = source[keys[i]];
+    if (value !== undefined && value !== null && value !== '') return value;
+  }
+  return undefined;
+}
+
+function toNumber(value: any): number | undefined {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+  const parsed = parseFloat(String(value ?? ''));
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function toText(value: any): string {
+  return value === undefined || value === null ? '' : String(value);
+}
+
+/** 酷狗评论时间："2026-01-12 19:23:34" 或秒/毫秒时间戳，统一转为 unix 秒。 */
+function parseKgTime(value: any): number | undefined {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) return undefined;
+    return value > 1e12 ? Math.floor(value / 1000) : Math.floor(value);
+  }
+  const text = toText(value);
+  if (!text) return undefined;
+  const matched = text.match(
+    /(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/,
+  );
+  if (!matched) {
+    const numeric = toNumber(text);
+    return numeric === undefined ? undefined : Math.floor(numeric);
+  }
+  const date = new Date(
+    Number(matched[1]),
+    Number(matched[2]) - 1,
+    Number(matched[3]),
+    Number(matched[4] || 0),
+    Number(matched[5] || 0),
+    Number(matched[6] || 0),
+  );
+  const ms = date.getTime();
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : undefined;
+}
+
+function fixCover(value: any): string | undefined {
+  if (typeof value !== 'string' || !value) return undefined;
+  let url = value
+    .replace(/\{size\}/g, '400')
+    .replace(/\{width\}/g, '400')
+    .replace(/\{height\}/g, '400');
+  if (url.startsWith('//')) url = `https:${url}`;
+  if (url.startsWith('http://')) url = `https://${url.slice(7)}`;
+  return url;
+}
+
+function splitArtists(value: any): string[] {
+  // 歌单/历史接口的歌手是对象数组（`singerinfo: [{ name }]`），统一取 name。
+  if (Array.isArray(value)) {
+    return value
+      .map((x) => toText(typeof x === 'object' && x ? pick(x, ['name', 'singer_name', 'singer']) : x).trim())
+      .filter(Boolean);
+  }
+  const text = toText(value);
+  if (!text) return [];
+  return text
+    .split(/[、,，&]/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function normalizeTrack(raw: any): Track | null {
+  if (!raw || typeof raw !== 'object') return null;
+
+  const hash = toText(pick(raw, ['FileHash', 'hash', 'file_hash'])).toLowerCase();
+  const albumAudioId = toNumber(pick(raw, ['MixSongID', 'mixsongid', 'album_audio_id', 'Audioid', 'audioid']));
+  const albumId = toNumber(pick(raw, ['AlbumID', 'album_id', 'albumid']));
+  if (!hash && albumAudioId === undefined) return null;
+
+  // `name` 是歌单/历史接口的曲名字段；放在最后，避免覆盖搜索接口的同名字段。
+  let title = toText(pick(raw, ['SongName', 'songname', 'song_name', 'FileName', 'filename', 'name']));
+  let artists = splitArtists(
+    pick(raw, ['SingerName', 'singername', 'authors', 'author_name', 'singer', 'singerinfo']),
+  );
+
+  if (artists.length === 0 && title.includes(' - ')) {
+    const pieces = title.split(' - ');
+    if (pieces.length >= 2) {
+      artists = [pieces[0].trim()];
+      title = pieces.slice(1).join(' - ').trim();
+    }
+  }
+
+  const albumName =
+    toText(pick(raw, ['AlbumName', 'album_name', 'albumname'])) ||
+    toText(pick(raw?.albuminfo, ['name', 'album_name']));
+
+  // `timelen` 是毫秒；`Duration` / `duration` 已是秒，规范要求秒。
+  const msDuration = toNumber(pick(raw, ['timelen', 'Timelen', 'timeLength']));
+  const duration =
+    msDuration !== undefined ? Math.round(msDuration / 1000) : toNumber(pick(raw, ['Duration', 'duration']));
+
+  const cover =
+    fixCover(pick(raw, ['Image', 'imgurl', 'album_sizable_cover', 'cover', 'image'])) ||
+    fixCover(raw?.trans_param?.union_cover) ||
+    fixCover(raw?.trans_param?.cdn_cover);
+
+  const extra: AnyRecord = {
+    hash,
+    album_id: albumId ?? 0,
+    album_audio_id: albumAudioId ?? 0,
+  };
+  const hqHash = pick(raw, ['HQFileHash', 'hq_hash']);
+  const sqHash = pick(raw, ['SQFileHash', 'sq_hash']);
+  const resHash = pick(raw, ['ResFileHash', 'res_hash']);
+  if (hqHash) extra.hq_hash = toText(hqHash);
+  if (sqHash) extra.sq_hash = toText(sqHash);
+  if (resHash) extra.res_hash = toText(resHash);
+  const privilege = pick(raw, ['Privilege', 'privilege']);
+  const payType = pick(raw, ['PayType', 'pay_type']);
+  if (privilege !== undefined) extra.privilege = privilege;
+  if (payType !== undefined) extra.pay_type = payType;
+
+  return {
+    id: hash || String(albumAudioId),
+    title,
+    artists,
+    album: albumName || undefined,
+    duration,
+    cover,
+    extra,
+  };
+}
+
+function mapTracks(list: any[]): Track[] {
+  const out: Track[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const track = normalizeTrack(list[i]);
+    if (track && track.title) out.push(track);
+  }
+  return out;
+}
+
+function hasMoreByTotal(total: any, page: number, pageSize: number): boolean {
+  const value = toNumber(total);
+  if (value !== undefined) return page * pageSize < value;
+  return false;
+}
+
+/** 在任意层级里找出最像“歌曲数组”的数组，兼容不同接口的包裹结构。 */
+function findTrackArray(node: any, depth = 0): any[] {
+  if (!node || depth > 4) return [];
+  let best: any[] = [];
+  if (Array.isArray(node)) {
+    const looksLikeTracks = node.some(
+      (item) =>
+        item &&
+        typeof item === 'object' &&
+        ('hash' in item || 'FileHash' in item || 'filename' in item || 'songname' in item),
+    );
+    if (looksLikeTracks && node.length > best.length) best = node;
+    for (let i = 0; i < node.length; i += 1) {
+      const nested = findTrackArray(node[i], depth + 1);
+      if (nested.length > best.length) best = nested;
+    }
+  } else if (typeof node === 'object') {
+    const keys = Object.keys(node);
+    for (let i = 0; i < keys.length; i += 1) {
+      const nested = findTrackArray(node[keys[i]], depth + 1);
+      if (nested.length > best.length) best = nested;
+    }
+  }
+  return best;
+}
+
+// ---------- 搜索 ----------
+
+export async function search(
+  ctx: PluginCtx,
+  params: { query: string; page: number; type: SearchType },
+): Promise<Page<Track | Sheet | Artist | Album>> {
+  const page = Math.max(1, toNumber(params.page) || 1);
+  const query = toText(params.query).trim();
+  if (!query) return { items: [], hasMore: false };
+
+  switch (params.type) {
+    case 'artist':
+      return searchArtists(ctx, query, page);
+    case 'album':
+      return searchAlbums(ctx, query, page);
+    case 'sheet':
+      return searchSheets(ctx, query, page);
+    default:
+      return searchMusic(ctx, query, page);
+  }
+}
+
+async function searchMusic(ctx: PluginCtx, query: string, page: number): Promise<Page<Track>> {
+  const response = await ctx.http.getJson('https://songsearch.kugou.com/song_search_v2', {
+    params: {
+      keyword: query,
+      page,
+      pagesize: PAGE_SIZE,
+      platform: 'WebFilter',
+      userid: -1,
+      clientver: 2000,
+      iscorrection: 1,
+      privilege_filter: 0,
+      filter: 10,
+      area_code: 'all',
+      tag: 'em',
+      sver: 5,
+    },
+    headers: { 'User-Agent': WEB_UA, Referer: 'https://www.kugou.com/' },
+  });
+  const data = response?.data ?? {};
+  const list = Array.isArray(data.lists) ? data.lists : [];
+  const items = mapTracks(list);
+  return {
+    items,
+    hasMore: data.total !== undefined ? hasMoreByTotal(data.total, page, PAGE_SIZE) : list.length >= PAGE_SIZE,
+  };
+}
+
+async function searchArtists(ctx: PluginCtx, query: string, page: number): Promise<Page<Artist>> {
+  const pageSize = 20;
+  const response = await ctx.http.getJson('http://mobilecdn.kugou.com/api/v3/search/singer', {
+    params: { format: 'json', keyword: query, page, pagesize: pageSize, showtype: 1 },
+    headers: { 'User-Agent': WEB_UA },
+  });
+  // 该接口成功时 data 直接是数组，与其它搜索接口的 { info: [] } 不同。
+  const list = Array.isArray(response?.data)
+    ? response.data
+    : Array.isArray(response?.data?.info)
+      ? response.data.info
+      : [];
+  const total = toNumber(response?.total ?? response?.data?.total);
+  const items: Artist[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const raw = list[i];
+    const id = pick(raw, ['singerid', 'id']);
+    if (id === undefined) continue;
+    items.push({
+      id: String(id),
+      name: toText(pick(raw, ['singername', 'name'])),
+      avatar: fixCover(pick(raw, ['imgurl', 'avatar'])),
+      description: toText(pick(raw, ['intro', 'description'])) || undefined,
+    });
+  }
+  return {
+    items,
+    hasMore: total !== undefined ? hasMoreByTotal(total, page, pageSize) : list.length >= pageSize,
+  };
+}
+
+async function searchAlbums(ctx: PluginCtx, query: string, page: number): Promise<Page<Album>> {
+  const pageSize = 20;
+  const response = await ctx.http.getJson('http://mobilecdn.kugou.com/api/v3/search/album', {
+    params: { format: 'json', keyword: query, page, pagesize: pageSize },
+    headers: { 'User-Agent': WEB_UA },
+  });
+  const data = response?.data ?? {};
+  const list = Array.isArray(data.info) ? data.info : [];
+  const items: Album[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const raw = list[i];
+    const id = pick(raw, ['albumid', 'album_id', 'id']);
+    if (id === undefined) continue;
+    items.push({
+      id: String(id),
+      title: toText(pick(raw, ['albumname', 'album_name', 'title'])),
+      artists: splitArtists(pick(raw, ['singer', 'singername', 'author'])),
+      cover: fixCover(pick(raw, ['imgurl', 'cover'])),
+      publishDate: toText(pick(raw, ['publishtime', 'publish_time'])).slice(0, 10) || undefined,
+      trackCount: toNumber(pick(raw, ['songcount', 'song_count'])),
+    });
+  }
+  return {
+    items,
+    hasMore: data.total !== undefined ? hasMoreByTotal(data.total, page, pageSize) : list.length >= pageSize,
+  };
+}
+
+async function searchSheets(ctx: PluginCtx, query: string, page: number): Promise<Page<Sheet>> {
+  const pageSize = 20;
+  const response = await ctx.http.getJson('http://mobilecdn.kugou.com/api/v3/search/special', {
+    params: { format: 'json', keyword: query, page, pagesize: pageSize, showtype: 1 },
+    headers: { 'User-Agent': WEB_UA },
+  });
+  const data = response?.data ?? {};
+  const list = Array.isArray(data.info) ? data.info : [];
+  const items: Sheet[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const raw = list[i];
+    const id = pick(raw, ['specialid', 'special_id', 'global_collection_id']);
+    if (id === undefined) continue;
+    items.push({
+      id: String(id),
+      title: toText(pick(raw, ['specialname', 'special_name', 'title'])),
+      cover: fixCover(pick(raw, ['imgurl', 'cover'])),
+      creator: toText(pick(raw, ['nickname', 'creator'])) || undefined,
+      trackCount: toNumber(pick(raw, ['songcount', 'song_count'])),
+      description: toText(pick(raw, ['introduction', 'description'])) || undefined,
+    });
+  }
+  return {
+    items,
+    hasMore: data.total !== undefined ? hasMoreByTotal(data.total, page, pageSize) : list.length >= pageSize,
+  };
+}
+
+// ---------- 登录 ----------
+//
+// 统一登录契约（见 docs/plugin-format.md 6.1）：插件只实现 loginStart /
+// loginAction / loginPoll / loginLogout，宿主按 login.methods 渲染 UI。
+// 内部保留各协议的细节：酷狗扫码、账号密码、手机验证码、手动 Token。
+
+const LOGIN_BASE = 'https://login-user.kugou.com';
+const SRCAPPID = 2919;
+
+/** 登录响应里 secu_params 的 AES 会话：随机 16 位 tempKey → MD5 派生 key/iv。 */
+function newLoginSession(): { tempKey: string; key: string; iv: string } {
+  const tempKey = randomString(16).toLowerCase();
+  const full = md5(tempKey);
+  return { tempKey, key: full.slice(0, 32), iv: full.slice(-16) };
+}
+
+function aesHex(ctx: PluginCtx, text: string, key: string, iv: string): string {
+  // 宿主 AES 输出 base64；酷狗协议用 32 字节 key（AES-256）并输出 hex。
+  return b64ToHex(ctx.crypto.aesEncrypt(text, key, iv, 'aes-256-cbc'));
+}
+
+function aesDecryptHex(ctx: PluginCtx, hex: string, key: string, iv: string): AnyRecord | string {
+  const text = ctx.crypto.aesDecrypt(hexToB64(hex), key, iv, 'aes-256-cbc');
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    return text;
+  }
+}
+
+/** 构造登录请求的公共参数（dfid/mid/uuid/appid/clientver/clienttime）。 */
+async function loginDeviceParams(): Promise<AnyRecord> {
+  const dev = getDevice();
+  return {
+    dfid: dev.dfid,
+    mid: dev.mid,
+    uuid: '-',
+    appid: APPID,
+    clientver: CLIENTVER,
+    clienttime: Math.floor(Date.now() / 1000),
+  };
+}
+
+function loginHeaders(params: AnyRecord): Record<string, string> {
+  return {
+    'User-Agent': ANDROID_UA,
+    dfid: String(params.dfid),
+    mid: String(params.mid),
+    clienttime: String(params.clienttime),
+    'kg-rc': '1',
+    'kg-thash': '5d816a0',
+    'kg-rec': '1',
+    'kg-rf': 'B9EDA08A64250DEFFBCADDEE00F8F25F',
+  };
+}
+
+/** 发送一次已签名的登录 POST 请求。 */
+async function postLogin(
+  ctx: PluginCtx,
+  url: string,
+  dataMap: AnyRecord,
+  extraHeaders: Record<string, string> = {},
+): Promise<AnyRecord> {
+  const params = await loginDeviceParams();
+  const body = JSON.stringify(dataMap);
+  params.signature = signatureAndroid(params, body);
+  const query = Object.keys(params)
+    .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(params[k]))}`)
+    .join('&');
+  const response = await ctx.http.postJson(`${url}?${query}`, dataMap, {
+    headers: { ...loginHeaders(params), ...extraHeaders },
+    timeout: 20000,
+  });
+  return response ?? {};
+}
+
+/** 从登录响应提取凭证；secu_params 需要用本次会话密钥解密。 */
+function extractCredentials(
+  ctx: PluginCtx,
+  response: AnyRecord,
+  session: { key: string; iv: string },
+): AnyRecord | null {
+  const data = response?.data ?? {};
+  if (data.secu_params) {
+    const decoded = aesDecryptHex(ctx, toText(data.secu_params), session.key, session.iv);
+    if (typeof decoded === 'object' && decoded) return { ...data, ...decoded };
+  }
+  if (data.token) return data;
+  return null;
+}
+
+function credentialsResult(data: AnyRecord): LoginResult {
+  const token = toText(data.token);
+  const userid = toText(data.userid);
+  return {
+    status: 'confirmed',
+    credentials: {
+      token,
+      userid,
+      vip_type: toText(data.vip_type),
+      vip_token: toText(data.vip_token),
+    },
+    profile: {
+      nickname: toText(data.nickname || data.nick_name),
+      userId: userid,
+      avatar: toText(data.user_pic || data.img || data.avatar),
+      vip: Number(toText(data.vip_type) || 0) > 0,
+    },
+  };
+}
+
+function loginError(response: AnyRecord): LoginResult {
+  const message = toText(response?.error || response?.msg || response?.message) || '登录失败';
+  return {
+    status: 'error',
+    errorCode: toText(response?.error_code || response?.status),
+    message,
+  };
+}
+
+// ---- 酷狗 App 扫码 ----
+
+async function startQrLogin(ctx: PluginCtx): Promise<LoginResult> {
+  const params: AnyRecord = {
+    dfid: '-',
+    mid: 'undefined',
+    uuid: '-',
+    appid: 1001,
+    clientver: CLIENTVER,
+    clienttime: Math.floor(Date.now() / 1000),
+    type: 1,
+    plat: 4,
+    qrcode_txt: `https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=${APPID}&`,
+    srcappid: SRCAPPID,
+  };
+  params.signature = signatureWeb(params);
+  const response = await ctx.http.getJson(`${LOGIN_BASE}/v2/qrcode`, {
+    params,
+    headers: { 'User-Agent': ANDROID_UA },
+    timeout: 20000,
+  });
+  const key = toText(response?.data?.qrcode);
+  if (!key) throw ctx.error('UPSTREAM_ERROR', '未获取到登录二维码');
+  const image = toText(response?.data?.qrcode_img);
+  return {
+    status: 'waiting',
+    session: key,
+    image: image.startsWith('data:') ? image : image ? `data:image/png;base64,${image}` : '',
+    url: `https://h5.kugou.com/apps/loginQRCode/html/index.html?qrcode=${key}`,
+    message: '请使用酷狗音乐 App 扫码',
+  };
+}
+
+async function pollQrLogin(ctx: PluginCtx, session: string): Promise<LoginResult> {
+  const query: AnyRecord = {
+    dfid: '-',
+    mid: 'undefined',
+    uuid: '-',
+    appid: APPID,
+    clientver: CLIENTVER,
+    clienttime: Math.floor(Date.now() / 1000),
+    plat: 4,
+    srcappid: SRCAPPID,
+    qrcode: session,
+    dev: getDevice().dev,
+  };
+  query.signature = signatureWeb(query);
+  const response = await ctx.http.getJson(`${LOGIN_BASE}/v2/get_userinfo_qrcode`, {
+    params: query,
+    headers: { 'User-Agent': ANDROID_UA },
+    timeout: 20000,
+  });
+  const data = response?.data ?? {};
+  const status = toNumber(data.status);
+  if (status === 4) {
+    // 扫码接口只返回 token/userid，VIP 字段需要用 token 再换一次账号信息。
+    const account = await refreshAccount(ctx, toText(data.token), toText(data.userid));
+    const merged = account ? { ...data, ...account } : data;
+    return { ...credentialsResult(merged), session };
+  }
+  if (status === 2) return { status: 'scanned', session, message: '已扫码，请在手机上确认' };
+  if (status === 0) return { status: 'expired', session, message: '二维码已过期，请刷新' };
+  return { status: 'waiting', session };
+}
+
+// ---- 账号密码 ----
+
+const LOGIN_T1 =
+  '562a6f12a6e803453647d16a08f5f0c2ff7eee692cba2ab74cc4c8ab47fc467561a7c6b586ce7dc46a63613b246737c03a1dc8f8d162d8ce1d2c71893d19f1d4b797685a4c6d3d81341cbde65e488c4829a9b4d42ef2df470eb102979fa5adcdd9b4eecfea8b909ff7599abeb49867640f10c3c70fc444effca9d15db44a9a6c907731e2bb0f22cd9b3536380169995693e5f0e2424e3378097d3813186e3fe96bbe7023808a0981b4e2b6135a76faac';
+const LOGIN_T2 =
+  '31c4daf4cf480169ccea1cb7d4a209295865a9d2b788510301694db229b87807469ea0d41b4d4b9173c2151da7294aeebfc9738df154bbdf11a4e117bb5dff6a3af8ce5ce333e681c1f29a44038f27567d58992eb81283e080778ac77db1400fdf49b7cf7e26be2e5af4da7830cc3be4';
+const LOGIN_T3 = 'MCwwLDAsMCwwLDAsMCwwLDA=';
+
+async function loginByPassword(
+  ctx: PluginCtx,
+  inputs: Record<string, string>,
+): Promise<LoginResult> {
+  const username = (inputs?.username || '').trim();
+  const password = inputs?.password || '';
+  if (!username || !password) throw ctx.error('INVALID_ARGS', '请输入账号和密码');
+  const clienttime = Date.now();
+  const session = newLoginSession();
+  const encrypted = aesHex(
+    ctx,
+    JSON.stringify({ pwd: password, code: '', clienttime_ms: clienttime }),
+    session.key,
+    session.iv,
+  );
+  const pk = ctx.crypto
+    .rsaEncryptHex(JSON.stringify({ clienttime_ms: clienttime, key: session.tempKey }), RSA_PUBLIC_KEY_PEM)
+    .toUpperCase();
+  const response = await postLogin(
+    ctx,
+    'https://gateway.kugou.com/v9/login_by_pwd',
+    {
+      plat: 1,
+      support_multi: 1,
+      clienttime_ms: clienttime,
+      t1: LOGIN_T1,
+      t2: LOGIN_T2,
+      t3: LOGIN_T3,
+      username,
+      params: encrypted,
+      pk,
+      dev: getDevice().dev,
+    },
+    { 'x-router': 'login.user.kugou.com' },
+  );
+  if (toNumber(response.status) !== 1) return loginError(response);
+  const credentials = extractCredentials(ctx, response, session);
+  if (!credentials) return loginError(response);
+  return credentialsResult(credentials);
+}
+
+// ---- 手机验证码 ----
+
+async function sendSmsCode(
+  ctx: PluginCtx,
+  inputs: Record<string, string>,
+): Promise<LoginResult> {
+  const mobile = (inputs?.mobile || '').trim();
+  if (!/^\d{11}$/.test(mobile)) throw ctx.error('INVALID_ARGS', '请输入正确的手机号');
+  const response = await postLogin(ctx, 'http://login.user.kugou.com/v7/send_mobile_code', {
+    businessid: 5,
+    mobile,
+    plat: 3,
+  });
+  if (toNumber(response.status) !== 1) return loginError(response);
+  return { status: 'need_action', message: '验证码已发送' };
+}
+
+async function loginBySms(
+  ctx: PluginCtx,
+  inputs: Record<string, string>,
+): Promise<LoginResult> {
+  const mobile = (inputs?.mobile || '').trim();
+  const code = (inputs?.code || '').trim();
+  if (!/^\d{11}$/.test(mobile)) throw ctx.error('INVALID_ARGS', '请输入正确的手机号');
+  if (!code) throw ctx.error('INVALID_ARGS', '请输入验证码');
+  const clienttime = Date.now();
+  const session = newLoginSession();
+  const encrypted = aesHex(ctx, JSON.stringify({ mobile, code }), session.key, session.iv);
+  const pk = ctx.crypto
+    .rsaEncryptHex(JSON.stringify({ clienttime_ms: clienttime, key: session.tempKey }), RSA_PUBLIC_KEY_PEM)
+    .toUpperCase();
+  const masked = `${mobile.slice(0, 2)}*****${mobile.slice(10, 11)}`;
+  const dfid = deviceDfid();
+  const response = await postLogin(
+    ctx,
+    'https://loginserviceretry.kugou.com/v7/login_by_verifycode',
+    {
+      plat: 1,
+      support_multi: 1,
+      clienttime_ms: clienttime,
+      mobile: masked,
+      key: signParamsKey(clienttime, APPID, CLIENTVER),
+      pk,
+      params: encrypted,
+      dfid: dfid || '-',
+      dev: getDevice().dev,
+      gitversion: '5f0b7c4',
+      t1: liteT1(ctx),
+      t2: liteT2(ctx),
+    },
+    {
+      'User-Agent': 'Android16-1070-11440-130-0-LOGIN-wifi',
+      'support-calm': '1',
+    },
+  );
+  if (toNumber(response.status) !== 1) return loginError(response);
+  const credentials = extractCredentials(ctx, response, session);
+  if (!credentials) return loginError(response);
+  return credentialsResult(credentials);
+}
+
+// ---- 手动填写 ----
+
+async function loginByToken(
+  ctx: PluginCtx,
+  inputs: Record<string, string>,
+): Promise<LoginResult> {
+  const token = (inputs?.token || '').trim();
+  if (!token) throw ctx.error('INVALID_ARGS', '请输入 Token');
+  const userid = (inputs?.userid || '').trim();
+  // 用 token 换一次账号信息，补全 vip_type / vip_token。
+  const account = await refreshAccount(ctx, token, userid);
+  if (account) return credentialsResult(account);
+  return {
+    status: 'confirmed',
+    credentials: { token, userid },
+    profile: { userId: userid },
+  };
+}
+
+// ---- 自动续期 ----
+
+// 概念版（lite）p3 加密密钥，来自参考项目 login_token.js 的 isLite 分支。
+const REFRESH_KEY = 'c24f74ca2820225badc01946dba4fdf7';
+const REFRESH_IV = 'adc01946dba4fdf7';
+const LITE_T2_KEY = 'fd14b35e3f81af3817a20ae7adae7020';
+const LITE_T2_IV = '17a20ae7adae7020';
+const LITE_T1_KEY = '5e4ef500e9597fe004bd09a46d8add98';
+const LITE_T1_IV = '04bd09a46d8add98';
+
+/** 概念版登录体的设备指纹 t2。 */
+function liteT2(ctx: PluginCtx): string {
+  const info = getDevice();
+  return aesHex(
+    ctx,
+    `${info.guid}|0f607264fc6318a92b9e13c65db7cd3c|${info.mac}|${info.dev}|${Date.now()}`,
+    LITE_T2_KEY,
+    LITE_T2_IV,
+  );
+}
+
+/** 概念版登录体的 t1。 */
+function liteT1(ctx: PluginCtx): string {
+  return aesHex(ctx, `|${Date.now()}`, LITE_T1_KEY, LITE_T1_IV);
+}
+
+/**
+ * 用 token 换一次账号信息（`/v5/login_by_token`），返回解密后的 data。
+ * 扫码登录拿不到 VIP 字段，登录成功后用它补全 vip_type / vip_token；
+ * 自动续期也复用它。
+ */
+async function refreshAccount(
+  ctx: PluginCtx,
+  token: string,
+  userid: string,
+): Promise<AnyRecord | null> {
+  if (!token) return null;
+  try {
+    const dateNow = Date.now();
+    // p3 使用固定 key/iv 加密 {clienttime, token}。
+    const p3 = aesHex(
+      ctx,
+      JSON.stringify({ clienttime: Math.floor(dateNow / 1000), token }),
+      REFRESH_KEY,
+      REFRESH_IV,
+    );
+    const session = newLoginSession();
+    const params = aesHex(ctx, JSON.stringify({}), session.key, session.iv);
+    const pk = ctx.crypto
+      .rsaEncryptHex(
+        JSON.stringify({ clienttime_ms: dateNow, key: session.tempKey }),
+        RSA_PUBLIC_KEY_PEM,
+      )
+      .toUpperCase();
+    let dfid = deviceDfid();
+    if (!dfid) dfid = '-';
+    const response = await postLogin(ctx, 'http://login.user.kugou.com/v5/login_by_token', {
+      dfid: dfid || '-',
+      dev: getDevice().dev,
+      p3,
+      plat: 1,
+      t1: liteT1(ctx),
+      t2: liteT2(ctx),
+      t3: LOGIN_T3,
+      pk,
+      params,
+      userid: userid || '0',
+      clienttime_ms: dateNow,
+    });
+    if (toNumber(response.status) !== 1) return null;
+    return extractCredentials(ctx, response, session);
+  } catch (error) {
+    // 补全 VIP 失败不应阻断登录，仍保留 token/userid。
+    ctx.log.warn('补全账号信息失败', String(error));
+    return null;
+  }
+}
+
+export async function loginRefresh(ctx: PluginCtx): Promise<LoginResult> {
+  const token = readSetting(ctx, 'token');
+  if (!token) throw ctx.error('AUTH_REQUIRED', '未登录');
+  const userid = readSetting(ctx, 'userid') || '0';
+  const credentials = await refreshAccount(ctx, token, userid);
+  if (!credentials) return loginError({ status: 0, message: '登录已失效' });
+  return credentialsResult(credentials);
+}
+
+// ---- 统一入口 ----
+
+export async function loginStart(
+  ctx: PluginCtx,
+  params: { method: string; inputs?: Record<string, string> },
+): Promise<LoginResult> {
+  const inputs = params?.inputs ?? {};
+  switch (params?.method) {
+    case 'qr':
+      return startQrLogin(ctx);
+    case 'password':
+      return loginByPassword(ctx, inputs);
+    case 'sms':
+      return loginBySms(ctx, inputs);
+    case 'token':
+      return loginByToken(ctx, inputs);
+    default:
+      throw ctx.error('INVALID_ARGS', `未知登录方式: ${params?.method}`);
+  }
+}
+
+export async function loginAction(
+  ctx: PluginCtx,
+  params: { session: string; action: string; inputs?: Record<string, string> },
+): Promise<LoginResult> {
+  const inputs = params?.inputs ?? {};
+  if (params?.action === 'sendCode') return sendSmsCode(ctx, inputs);
+  throw ctx.error('INVALID_ARGS', `未知登录动作: ${params?.action}`);
+}
+
+export async function loginPoll(
+  ctx: PluginCtx,
+  params: { session: string },
+): Promise<LoginResult> {
+  const session = toText(params?.session);
+  if (!session) throw ctx.error('INVALID_ARGS', '缺少登录会话');
+  return pollQrLogin(ctx, session);
+}
+
+export async function loginLogout(): Promise<Record<string, never>> {
+  return {};
+}
+
+// ---------- 取链 ----------
+
+// 概念版（lite）RSA 公钥，来自参考项目 util/crypto.js 的 publicLiteRasKey。
+const RSA_PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
+MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDECi0Np2UR87scwrvTr72L6oO01rBbbBPriSDFPxr3Z5syug0O24QyQO8bg27+0+4kBzTBTBOZ/WWU0WryL1JSXRTXLgFVxtzIY41Pe7lPOgsfTCn5kZcvKhYKJesKnnJDNr5/abvTGf+rHG3YRwsCHcQ08/q6ifSioBszvb3QiwIDAQAB
+-----END PUBLIC KEY-----`;
+const KEY_SALT = '185672dd44712f60bb1736df5a377e82';
+const TRACKER_HEADERS: Record<string, string> = {
+  'User-Agent': ANDROID_UA,
+  'x-router': 'trackercdn.kugou.com',
+  'kg-rc': '1',
+  'kg-thash': '5d816a0',
+  'kg-rec': '1',
+  'kg-rf': 'B9EDA08A64250DEFFBCADDEE00F8F25F',
+};
+
+// 授权链接口（/tracker/v5/url、/v1/authorization）不能带 x-router，
+// 否则网关会走错路由返回 404/502。
+const AUTH_HEADERS: Record<string, string> = {
+  'User-Agent': ANDROID_UA,
+  'kg-rc': '1',
+  'kg-thash': '5d816a0',
+  'kg-rec': '1',
+  'kg-rf': 'B9EDA08A64250DEFFBCADDEE00F8F25F',
+};
+
+/**
+ * 取链/登录用的设备 dfid。
+ *
+ * 参考项目的授权链与 `/v6/priv_url` 都直接用随机 24 位 dfid，从不调用设备注册
+ * 接口（`r_register_dev`）；实测随机值与 `'-'` 都能通过授权链。这里沿用同一策略，
+ * 省掉一次 RSA+AES 注册请求，也避免注册被风控拦截时整条取链链路被跳过。
+ */
+function deviceDfid(): string {
+  return getDevice().dfid;
+}
+
+/** 把宿主音质偏好映射到酷狗 /v5/url 的 quality 与对应 hash。 */
+function pickV5Quality(extra: AnyRecord, quality: string): { quality: number | string; hash: string } {
+  const file = toText(extra.hash).toLowerCase();
+  const hq = toText(extra.hq_hash).toLowerCase();
+  const sq = toText(extra.sq_hash).toLowerCase();
+  const res = toText(extra.res_hash).toLowerCase();
+  const token = normalizeQuality(quality);
+  if (token === 'flac24bit' && res) return { quality: 'flac24bit', hash: res };
+  if (token === 'flac24bit' && sq) return { quality: 'flac', hash: sq };
+  if (token === 'flac' && sq) return { quality: 'flac', hash: sq };
+  if (token === '320k' && hq) return { quality: 320, hash: hq };
+  return { quality: 128, hash: file };
+}
+
+/** `/v6/priv_url` 的 tracker key 固定盐（与官方客户端一致）。 */
+const PRIV_KEY_SALT = '185672dd44712f60bb1736df5a377e82';
+
+/**
+ * 归一化宿主传来的音质值。
+ *
+ * 宿主目前把 MusicFree 档位 `low/standard/high/super` 原样透传给插件，
+ * 而 PM 规范与 `sources[].qualities` 用的是 `128k/320k/flac/flac24bit`。
+ * 这里把两套写法收敛成后者，避免“选无损却请求 128k”的错配。
+ */
+function normalizeQuality(quality: string): string {
+  const token = toText(quality).toLowerCase();
+  if (token === 'low' || token === '128k' || token === '128') return '128k';
+  if (
+    token === 'standard' ||
+    token === '320k' ||
+    token === '320' ||
+    token === 'high' ||
+    token === 'higher'
+  ) {
+    return '320k';
+  }
+  if (token === 'flac') return 'flac';
+  if (
+    token === 'super' ||
+    token === 'lossless' ||
+    token === 'highest' ||
+    token === 'hires' ||
+    token === 'flac24bit'
+  ) {
+    return 'flac24bit';
+  }
+  return '128k';
+}
+
+/** 按请求音质的 bitRate 上限过滤，避免返回超过用户选择的高音质。 */
+function privBitrateCap(quality: string): number {
+  const token = normalizeQuality(quality);
+  if (token === '128k') return 128;
+  if (token === '320k') return 320;
+  return Number.POSITIVE_INFINITY;
+}
+
+/**
+ * `/v6/priv_url` 取链。
+ * 先匿名请求：免费版权曲目会返回明文 `info.tracker_url`；
+ * 登录态请求反而可能只给加密 mgg（en_tracker_url），播放器无法解码。
+ * 匿名拿不到时再带 token / vip 走会员通道。
+ */
+async function fetchPrivUrl(
+  ctx: PluginCtx,
+  extra: AnyRecord,
+  quality: string,
+): Promise<MediaSource | null> {
+  const anonymous = await requestPrivUrl(ctx, extra, quality, false);
+  if (anonymous) return anonymous;
+  // 未登录时没有第二套凭证，再请求一次只会得到完全相同的结果。
+  if (!readSetting(ctx, 'token')) return null;
+  return requestPrivUrl(ctx, extra, quality, true);
+}
+
+async function requestPrivUrl(
+  ctx: PluginCtx,
+  extra: AnyRecord,
+  quality: string,
+  useAuth: boolean,
+): Promise<MediaSource | null> {
+  const hash = toText(extra.hash).toLowerCase();
+  if (!hash) return null;
+  const token = useAuth ? readSetting(ctx, 'token') : '';
+  const vipToken = useAuth ? readSetting(ctx, 'vip_token') : '';
+  const vipType = useAuth ? toNumber(readSetting(ctx, 'vip_type')) ?? 0 : 0;
+  const userid = readSetting(ctx, 'userid');
+  const dev = getDevice();
+  const clienttimeMs = Date.now();
+  const data: AnyRecord = {
+    area_code: '1',
+    behavior: 'play',
+    qualities: [
+      '128',
+      '320',
+      'flac',
+      'high',
+      'multitrack',
+      'viper_atmos',
+      'viper_tape',
+      'viper_clear',
+      'super',
+    ],
+    resource: {
+      // 服务端按字符串解析该字段，传数字会返回 param error, unmarshal failed。
+      album_audio_id: toText(extra.album_audio_id) || '0',
+      collect_list_id: '3',
+      collect_time: clienttimeMs,
+      hash,
+      id: 0,
+      page_id: 1,
+      type: 'audio',
+    },
+    tracker_param: {
+      all_m: 1,
+      auth: '',
+      is_free_part: 0,
+      key: md5(`${hash}${PRIV_KEY_SALT}${APPID}${dev.mid}${userid || 0}`),
+      module_id: 0,
+      need_climax: 1,
+      need_xcdn: 1,
+      open_time: '',
+      pid: '411',
+      pidversion: '3001',
+      priv_vip_type: '6',
+      viptoken: vipToken,
+    },
+    userid: userid || '0',
+    vip: vipType,
+  };
+  // 匿名请求不能带 token，否则会进入加密 DRM 分支。
+  if (token) data.token = token;
+  try {
+    const response = await kgRequest(ctx, {
+      url: '/v6/priv_url',
+      method: 'POST',
+      router: 'tracker.kugou.com',
+      data,
+    });
+    return extractPrivSource(response, quality);
+  } catch (error) {
+    ctx.log.warn('/v6/priv_url 取链失败', String(error));
+    return null;
+  }
+}
+
+function extractPrivSource(
+  response: AnyRecord,
+  quality: string,
+): MediaSource | null {
+  const raw = response?.data;
+  const list = Array.isArray(raw) ? raw : raw && typeof raw === 'object' ? [raw] : [];
+  const cap = privBitrateCap(quality);
+  let best: { url: string; bitrate: number; info: AnyRecord } | null = null;
+  let bestOverCap: { url: string; bitrate: number; info: AnyRecord } | null = null;
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const entry = item as AnyRecord;
+    const info = (entry.info ?? {}) as AnyRecord;
+    // 只接受明文 tracker_url；en_tracker_url 是加密 mgg，播放器无法解码。
+    const plain = Array.isArray(info.tracker_url)
+      ? (info.tracker_url as unknown[]).filter((u) => typeof u === 'string' && u)
+      : [];
+    const url = toText(plain[0] || entry.url);
+    if (!url) continue;
+    if (toText(info.tracker_type) === 'trial') continue;
+    const bitrate = toNumber(info.bitrate) ?? toNumber(entry.bitRate) ?? 0;
+    const hit = { url, bitrate, info };
+    if (bitrate <= cap) {
+      if (!best || bitrate > best.bitrate) best = hit;
+    } else if (!bestOverCap || bitrate < bestOverCap.bitrate) {
+      bestOverCap = hit;
+    }
+  }
+  const picked = best || bestOverCap;
+  if (!picked) return null;
+  return {
+    url: picked.url.startsWith('http://') ? `https://${picked.url.slice(7)}` : picked.url,
+    quality: qualityTokenFromSongInfo({
+      extName: toText(picked.info.extname),
+      // 真实接口是 bps，测试/mock 可能给 kbps。
+      bitRate: picked.bitrate >= 1000 ? Math.round(picked.bitrate / 1000) : picked.bitrate,
+    } as AnyRecord),
+    headers: { 'User-Agent': ANDROID_UA, Referer: 'https://www.kugou.com/' },
+  };
+}
+
+/**
+ * 网关 `/v5/url` 取链：带设备 dfid + 可选 token，支持 320k/flac。
+ * 失败（未注册、付费、试听）返回 null，由调用方回退到 128k 接口。
+ */
+/**
+ * 登录态取链（参考项目 `/song/url/auth` 的做法）：
+ * `/v1/user_verify` 拿用户级 auth → `/v1/authorization` 拿曲目级 auth + open_time
+ * → `/tracker/v5/url` 返回明文地址。概念版会员可直接取 320k/flac。
+ */
+function authQuality(quality: string): number | string {
+  const token = normalizeQuality(quality);
+  if (token === '320k') return 320;
+  if (token === 'flac') return 'flac';
+  if (token === 'flac24bit') return 'flac24bit';
+  return 128;
+}
+
+/**
+ * 授权链的音质尝试顺序。
+ *
+ * 24bit 不是所有会员都开放，失败时再用 flac 请求一次，避免“无损”档
+ * 因为 24bit 不可用而直接掉到 320k。
+ */
+function authQualityChain(quality: string): Array<number | string> {
+  const primary = authQuality(quality);
+  if (primary === 'flac24bit') return ['flac24bit', 'flac'];
+  return [primary];
+}
+
+/**
+ * 识别酷狗的鉴权失败：凭证失效时抛 `AUTH_EXPIRED`，让宿主走
+ * `loginRefresh` 续期并自动重试一次，而不是静默降级成匿名试听。
+ */
+function throwIfAuthExpired(ctx: PluginCtx, response: AnyRecord, action: string): void {
+  if (!response || typeof response !== 'object') return;
+  const code = toNumber(response.error_code);
+  const message = `${toText(response.msg) || toText(response.error) || ''}`.toLowerCase();
+  const expired =
+    code === 20018 ||
+    /token|登录|login|auth|失效|过期|expired/.test(message);
+  if (expired) {
+    // 宿主续期后会重试；清掉 30 分钟的 user_auth 缓存，确保用新 token 重新取授权。
+    ctx.cache.remove('kg:user_auth');
+    throw ctx.error('AUTH_EXPIRED', `酷狗登录凭证已失效（${action}）`);
+  }
+}
+
+async function fetchAuthUrl(
+  ctx: PluginCtx,
+  extra: AnyRecord,
+  quality: string,
+): Promise<MediaSource | null> {
+  if (!readSetting(ctx, 'token')) return null;
+  const hash = toText(extra.hash).toLowerCase();
+  if (!hash) return null;
+  const albumAudioId = toNumber(extra.album_audio_id) ?? 0;
+  try {
+    const userAuth = await fetchUserAuth(ctx);
+    if (!userAuth) return null;
+    const songAuth = await fetchSongAuth(ctx, hash, albumAudioId, userAuth);
+    if (!songAuth) return null;
+
+    const dev = getDevice();
+    // 与参考项目一致：用会话内随机 dfid，不依赖设备注册结果。
+    const dfid = deviceDfid();
+    const userid = readSetting(ctx, 'userid');
+    const clienttime = Math.floor(Date.now() / 1000);
+    const qualities = authQualityChain(quality);
+    for (let i = 0; i < qualities.length; i += 1) {
+      const params: AnyRecord = {
+        album_id: toNumber(extra.album_id) ?? 0,
+        area_code: 1,
+        module: '',
+        hash,
+        need_m: 0,
+        ssa_flag: 'is_fromtrack',
+        version: 11430,
+        open_time: songAuth.openTime,
+        ptype: 0,
+        need_ogg: 1,
+        page_id: 967177915,
+        auth: songAuth.auth,
+        mtype: 0,
+        quality: qualities[i],
+        album_audio_id: albumAudioId,
+        behavior: 'play',
+        pid: 411,
+        module_id: 51,
+        cmd: 26,
+        ppage_id: '356753938,823673182,967485191',
+        clientver: 11561,
+        pidversion: 3001,
+        cdnBackup: 1,
+        dfid,
+        mid: dev.mid,
+        uuid: '-',
+        appid: APPID,
+        clienttime,
+      };
+      if (userid) params.userid = userid;
+      params.token = readSetting(ctx, 'token');
+      params.key = md5(`${hash}${KEY_SALT}${APPID}${dev.mid}${userid || 0}`);
+      // 参考项目 song_url_auth 的 notSign 实际未生效，仍会带 android signature。
+      params.signature = signatureAndroid(params, '');
+
+      const query = Object.keys(params)
+        .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(params[k]))}`)
+        .join('&');
+      const response = await ctx.http.getJson(`https://gateway.kugou.com/tracker/v5/url?${query}`, {
+        headers: Object.assign({}, AUTH_HEADERS, {
+          dfid,
+          mid: dev.mid,
+          clienttime: String(clienttime),
+        }),
+        timeout: 20000,
+      });
+      const source = extractAuthSource(response, quality);
+      if (source) return source;
+    }
+    return null;
+  } catch (error) {
+    if ((error as AnyRecord)?.code === 'AUTH_EXPIRED') throw error;
+    ctx.log.warn('/tracker/v5/url 授权取链失败', String(error));
+    return null;
+  }
+}
+
+async function fetchUserAuth(ctx: PluginCtx): Promise<string> {
+  const cached = ctx.cache.get('kg:user_auth');
+  if (typeof cached === 'string' && cached) return cached;
+  const token = readSetting(ctx, 'token');
+  const userid = readSetting(ctx, 'userid');
+  if (!token) return '';
+  try {
+    const dev = getDevice();
+    const dfid = deviceDfid();
+    const clienttime = Math.floor(Date.now() / 1000);
+    const params: AnyRecord = {
+      dfid,
+      mid: dev.mid,
+      uuid: '-',
+      appid: APPID,
+      clientver: 11430,
+      clienttime,
+      platid: 1,
+      module_id: 51,
+      token,
+      userid,
+    };
+    params.signature = signatureAndroid(params, '');
+    const query = Object.keys(params)
+      .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(params[k]))}`)
+      .join('&');
+    const response = await ctx.http.getJson(`https://gateway.kugou.com/v1/user_verify?${query}`, {
+      headers: Object.assign({}, AUTH_HEADERS, {
+        'x-router': 'trackercdngz.kugou.com',
+        dfid,
+        mid: dev.mid,
+        clienttime: String(clienttime),
+      }),
+      timeout: 20000,
+    });
+    const auth = toText(response?.data?.auth);
+    if (auth) {
+      ctx.cache.set('kg:user_auth', auth, 30 * 60 * 1000);
+      return auth;
+    }
+    throwIfAuthExpired(ctx, response, '/v1/user_verify');
+    return '';
+  } catch (error) {
+    if ((error as AnyRecord)?.code === 'AUTH_EXPIRED') throw error;
+    ctx.log.warn('/v1/user_verify 获取授权失败', String(error));
+    return '';
+  }
+}
+
+async function fetchSongAuth(
+  ctx: PluginCtx,
+  hash: string,
+  albumAudioId: number,
+  userAuth: string,
+): Promise<{ auth: string; openTime: number } | null> {
+  try {
+    const dev = getDevice();
+    const dfid = deviceDfid();
+    const clienttime = Math.floor(Date.now() / 1000);
+    const params: AnyRecord = {
+      dfid,
+      mid: dev.mid,
+      uuid: '-',
+      appid: APPID,
+      clientver: 11561,
+      clienttime,
+      platid: 1,
+      module_id: 51,
+      album_audio_id: albumAudioId,
+      hash,
+      authorization: userAuth,
+      token: readSetting(ctx, 'token'),
+      userid: readSetting(ctx, 'userid'),
+    };
+    params.signature = signatureAndroid(params, '');
+    const query = Object.keys(params)
+      .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(params[k]))}`)
+      .join('&');
+    const response = await ctx.http.getJson(`https://gateway.kugou.com/v1/authorization?${query}`, {
+      headers: Object.assign({}, AUTH_HEADERS, {
+        'x-router': 'trackercdngz.kugou.com',
+        dfid,
+        mid: dev.mid,
+        clienttime: String(clienttime),
+      }),
+      timeout: 20000,
+    });
+    const auth = toText(response?.data?.auth);
+    if (!auth) {
+      throwIfAuthExpired(ctx, response, '/v1/authorization');
+      return null;
+    }
+    return { auth, openTime: toNumber(response?.data?.open_time) ?? 0 };
+  } catch (error) {
+    if ((error as AnyRecord)?.code === 'AUTH_EXPIRED') throw error;
+    ctx.log.warn('/v1/authorization 获取授权失败', String(error));
+    return null;
+  }
+}
+
+function extractAuthSource(response: AnyRecord, quality: string): MediaSource | null {
+  // `/tracker/v5/url` 的 url 可能是数组，取第一条；没有再用 backupUrl。
+  const rawUrl = Array.isArray(response?.url) ? response.url[0] : response?.url;
+  const url =
+    toText(rawUrl) ||
+    (Array.isArray(response?.backupUrl) ? toText(response.backupUrl[0]) : '');
+  if (!url) return null;
+  return {
+    url: url.startsWith('http://') ? `https://${url.slice(7)}` : url,
+    quality: qualityTokenFromSongInfo({
+      extName: toText(response?.extName),
+      bitRate: (() => {
+        const raw = toNumber(response?.bitRate) ?? 0;
+        return raw >= 1000 ? Math.round(raw / 1000) : raw;
+      })(),
+    } as AnyRecord),
+    headers: { 'User-Agent': ANDROID_UA, Referer: 'https://www.kugou.com/' },
+  };
+}
+
+async function fetchV5Url(ctx: PluginCtx, extra: AnyRecord, quality: string): Promise<MediaSource | null> {
+  try {
+    const picked = pickV5Quality(extra, quality);
+    if (!picked.hash) return null;
+    const dfid = deviceDfid();
+
+    const dev = getDevice();
+    const token = readSetting(ctx, 'token');
+    const userid = readSetting(ctx, 'userid');
+    const clienttime = Math.floor(Date.now() / 1000);
+    const params: AnyRecord = {
+      dfid,
+      mid: dev.mid,
+      uuid: '-',
+      appid: APPID,
+      clientver: 11430,
+      clienttime,
+      album_id: toNumber(extra.album_id) ?? 0,
+      area_code: 1,
+      hash: picked.hash,
+      ssa_flag: 'is_fromtrack',
+      version: 11430,
+      // 概念版（lite）平台参数，与 song_url.js 的 platform=lite 分支一致。
+      page_id: 967177915,
+      quality: picked.quality,
+      album_audio_id: toNumber(extra.album_audio_id) ?? 0,
+      behavior: 'play',
+      pid: 411,
+      cmd: 26,
+      pidversion: 3001,
+      IsFreePart: 0,
+      ppage_id: '356753938,823673182,967485191',
+      cdnBackup: 1,
+      module: '',
+    };
+    if (token) params.token = token;
+    if (userid) params.userid = userid;
+    params.key = md5(`${picked.hash}${KEY_SALT}${APPID}${dev.mid}${userid || 0}`);
+    params.signature = signatureAndroid(params, '');
+
+    const query = Object.keys(params)
+      .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(params[k]))}`)
+      .join('&');
+    const response = await ctx.http.getJson(`https://gateway.kugou.com/v5/url?${query}`, {
+      headers: Object.assign({}, TRACKER_HEADERS, {
+        dfid,
+        mid: dev.mid,
+        clienttime: String(clienttime),
+      }),
+      timeout: 20000,
+    });
+    const url = toText(response?.url);
+    if (!url) return null;
+    return {
+      url: url.startsWith('http://') ? `https://${url.slice(7)}` : url,
+      quality: qualityTokenFromSongInfo(response),
+      headers: { 'User-Agent': ANDROID_UA, Referer: 'https://www.kugou.com/' },
+    };
+  } catch (error) {
+    ctx.log.warn('v5/url 取链失败，回退 128k', String(error));
+    return null;
+  }
+}
+
+/**
+ * 酷狗官方播放信息接口（m.kugou.com），免签名、免 SSA，作为 128k 兜底。
+ * 免费曲目返回真实播放地址；付费曲目返回 error=需要付费。
+ */
+async function fetchSongInfo(ctx: PluginCtx, hash: string): Promise<AnyRecord | null> {
+  try {
+    const token = readSetting(ctx, 'token');
+    const userid = readSetting(ctx, 'userid');
+    const response = await ctx.http.getJson('https://m.kugou.com/app/i/getSongInfo.php', {
+      params: {
+        cmd: 'playInfo',
+        hash: hash.toLowerCase(),
+        ...(token ? { token } : {}),
+        ...(userid ? { userid } : {}),
+      },
+      headers: { 'User-Agent': WEB_UA, Referer: 'https://www.kugou.com/' },
+      timeout: 20000,
+    });
+    return response && typeof response === 'object' ? response : null;
+  } catch (error) {
+    ctx.log.warn('getSongInfo 请求失败', String(error));
+    return null;
+  }
+}
+
+function qualityTokenFromSongInfo(info: AnyRecord): string {
+  const ext = toText(info.extName).toLowerCase();
+  const bitRate = toNumber(info.bitRate) ?? 0;
+  if (ext.includes('flac') || ext.includes('ape') || ext.includes('wav')) {
+    return bitRate >= 1000 ? 'flac24bit' : 'flac';
+  }
+  if (bitRate >= 320) return '320k';
+  if (bitRate >= 192) return '192k';
+  return '128k';
+}
+
+/** 按请求音质优先选择对应文件 hash，最终兜底到 128k hash。 */
+function hashCandidates(extra: AnyRecord, quality: string): string[] {
+  const file = toText(extra.hash);
+  const hq = toText(extra.hq_hash);
+  const sq = toText(extra.sq_hash);
+  const res = toText(extra.res_hash);
+  const order: string[] = [];
+  const push = (value: string) => {
+    const hash = value.toLowerCase();
+    if (hash && order.indexOf(hash) === -1) order.push(hash);
+  };
+
+  const token = normalizeQuality(quality);
+  if (token === 'flac' || token === 'flac24bit') {
+    push(res);
+    push(sq);
+    push(hq);
+  } else if (token === '320k') {
+    push(hq);
+    push(file);
+  } else {
+    push(file);
+  }
+  push(file);
+  push(hq);
+  push(sq);
+  push(res);
+  return order;
+}
+
+export async function getMediaSource(
+  ctx: PluginCtx,
+  params: { track: Track; quality: string },
+): Promise<MediaSource | null> {
+  const extra = (params.track.extra ?? {}) as AnyRecord;
+  // 宿主可能传 MusicFree 档位（low/standard/high/super），统一成 PM 质量 token。
+  const requested = normalizeQuality(toText(params.quality));
+  // 登录态优先走授权链 /v1/user_verify → /v1/authorization → /tracker/v5/url，
+  // 与参考项目 /song/url/auth 一致，非会员也能拿到完整 128（ogg）。
+  const authed = await fetchAuthUrl(ctx, extra, requested);
+  if (authed) return authed;
+  // 未登录兜底：/v6/priv_url 匿名返回明文 tracker_url。
+  const priv = await fetchPrivUrl(ctx, extra, requested);
+  if (priv) return priv;
+
+  // 回退网关 /v5/url（设备注册后可用，支持 320k/flac）。
+  const v5 = await fetchV5Url(ctx, extra, requested);
+  if (v5) return v5;
+
+  const candidates = hashCandidates(extra, requested);
+  if (candidates.length === 0) throw ctx.error('NOT_FOUND', '缺少歌曲 hash，无法取链');
+
+  let lastError = '';
+  for (let i = 0; i < candidates.length; i += 1) {
+    const info = await fetchSongInfo(ctx, candidates[i]);
+    const url = toText(info?.url);
+    if (url) {
+      return {
+        url,
+        quality: qualityTokenFromSongInfo((info ?? {}) as AnyRecord),
+        headers: { 'User-Agent': WEB_UA, Referer: 'https://www.kugou.com/' },
+      };
+    }
+    const error = toText(info?.error);
+    if (error) lastError = error;
+  }
+
+  const message = lastError ? `未获取到播放地址：${lastError}` : '未获取到播放地址';
+  if (/付费|版权|VIP|vip|下架|无/.test(lastError)) {
+    throw ctx.error('NOT_FOUND', message);
+  }
+  throw ctx.error('UPSTREAM_ERROR', message, { retryable: true });
+}
+
+// ---------- 歌词 ----------
+
+export async function getLyric(
+  ctx: PluginCtx,
+  params: { track: Track },
+): Promise<string | { lyric: string; translation?: string }> {
+  const extra = (params.track.extra ?? {}) as AnyRecord;
+  const hash = toText(extra.hash || params.track.id).toLowerCase();
+  const keyword = `${params.track.title} - ${(params.track.artists || []).join(',')}`;
+  const duration = Math.round((params.track.duration ?? 0) * 1000);
+
+  const searchResponse = await ctx.http.getJson('https://lyrics.kugou.com/search', {
+    params: {
+      ver: 1,
+      man: 'yes',
+      client: 'pc',
+      hash,
+      keyword,
+      duration,
+      fmt: 'lrc',
+      charset: 'utf8',
+    },
+    headers: { 'User-Agent': WEB_UA, Referer: 'https://www.kugou.com/' },
+  });
+
+  const candidates = Array.isArray(searchResponse?.candidates) ? searchResponse.candidates : [];
+  if (candidates.length === 0) return '';
+  const candidate = candidates[0];
+
+  const downloadResponse = await ctx.http.getJson('https://lyrics.kugou.com/download', {
+    params: {
+      ver: 1,
+      client: 'pc',
+      id: candidate.id,
+      accesskey: candidate.accesskey,
+      fmt: 'lrc',
+      charset: 'utf8',
+    },
+    headers: { 'User-Agent': WEB_UA },
+  });
+
+  if (typeof downloadResponse?.content !== 'string' || !downloadResponse.content) return '';
+  return base64DecodeUtf8(downloadResponse.content);
+}
+
+// ---------- 榜单 ----------
+
+export async function getTopLists(ctx: PluginCtx): Promise<TopListGroup[]> {
+  const response = await ctx.http.getJson('http://mobilecdn.kugou.com/api/v3/rank/list', {
+    params: { version: 9108, plat: 0, page: 1, pagesize: 100 },
+    headers: { 'User-Agent': WEB_UA },
+  });
+  const data = response?.data ?? {};
+  const list = Array.isArray(data.info) ? data.info : Array.isArray(data.list) ? data.list : [];
+  const items: TopList[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const raw = list[i];
+    const id = pick(raw, ['rankid', 'rank_id']);
+    if (id === undefined) continue;
+    items.push({
+      id: String(id),
+      title: toText(pick(raw, ['rankname', 'rank_name'])),
+      cover: fixCover(pick(raw, ['img_9', 'img_5', 'imgurl', 'cover'])),
+      description: toText(pick(raw, ['intro', 'description'])) || undefined,
+    });
+  }
+  return [{ title: '酷狗榜单', items }];
+}
+
+export async function getTopListDetail(
+  ctx: PluginCtx,
+  params: { topList: TopList; page: number },
+): Promise<Page<Track>> {
+  const page = Math.max(1, toNumber(params.page) || 1);
+  const pageSize = 100;
+  const response = await ctx.http.getJson('http://mobilecdn.kugou.com/api/v3/rank/song', {
+    params: {
+      rankid: params.topList?.id,
+      page,
+      pagesize: pageSize,
+      version: 9108,
+      plat: 0,
+      area_code: 1,
+      tag: 'em',
+    },
+    headers: { 'User-Agent': WEB_UA },
+  });
+  const data = response?.data ?? {};
+  const list = Array.isArray(data.info) ? data.info : findTrackArray(data);
+  const items = mapTracks(list);
+  return {
+    items,
+    hasMore: data.total !== undefined ? hasMoreByTotal(data.total, page, pageSize) : list.length >= pageSize,
+  };
+}
+
+// ---------- 推荐位 ----------
+
+/** 每日推荐（未登录时退化为热门推荐；失败返回空）。 */
+async function fetchDailyRecommend(ctx: PluginCtx): Promise<Track[]> {
+  const userid = readSetting(ctx, 'userid') || '0';
+  try {
+    const response = await kgRequest(ctx, {
+      url: '/everyday_song_recommend',
+      method: 'POST',
+      router: 'everydayrec.service.kugou.com',
+      data: { platform: 'android', userid },
+    });
+    return mapTracks(findTrackArray(response));
+  } catch (error) {
+    ctx.log.warn('每日推荐获取失败', String(error));
+    return [];
+  }
+}
+
+/** 最近收听（需要登录）。 */
+async function fetchUserHistory(ctx: PluginCtx): Promise<Track[]> {
+  const token = readSetting(ctx, 'token');
+  const userid = readSetting(ctx, 'userid');
+  if (!token || !userid) throw ctx.error('AUTH_REQUIRED', '登录后查看最近收听');
+  const response = await kgRequest(ctx, {
+    url: '/playhistory/v1/get_songs',
+    method: 'POST',
+    data: { token, userid, source_classify: 'app', to_subdivide_sr: 1 },
+  });
+  // 历史条目是「播放记录 + info 歌曲信息」两层，歌曲字段都在 info 里；
+  // 数组元素本身没有 hash，通用的 findTrackArray 识别不到，这里按固定层级取。
+  const data = response?.data ?? {};
+  const rawSongs: any[] = Array.isArray(data.songs) ? data.songs : [];
+  const songs = rawSongs.map((item) =>
+    item && typeof item === 'object' && item.info && typeof item.info === 'object' ? item.info : item,
+  );
+  return mapTracks(songs);
+}
+
+/** 用户自建歌单（需要登录）；未登录或失败返回空。 */
+async function fetchUserPlaylists(ctx: PluginCtx): Promise<Sheet[]> {
+  const token = readSetting(ctx, 'token');
+  const userid = readSetting(ctx, 'userid');
+  if (!token || !userid) return [];
+  const response = await kgRequest(ctx, {
+    url: '/v7/get_all_list',
+    method: 'POST',
+    router: 'cloudlist.service.kugou.com',
+    params: { plat: 1 },
+    data: { userid, token, total_ver: 979, type: 2, page: 1, pagesize: 30 },
+  });
+  const data = response?.data ?? {};
+  const list = Array.isArray(data.info) ? data.info : Array.isArray(data.list) ? data.list : [];
+  const out: Sheet[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const raw = list[i];
+    const id = pick(raw, ['global_collection_id', 'listid', 'list_id', 'id']);
+    if (id === undefined) continue;
+    const count = toNumber(pick(raw, ['count', 'song_count', 'total'])) ?? 0;
+    // 空歌单（如未使用的「默认收藏」）不放进推荐位，避免点开是空列表。
+    if (count <= 0) continue;
+    out.push({
+      id: `pl:${String(id)}`,
+      title: toText(pick(raw, ['name', 'list_name', 'specialname'])) || '未命名歌单',
+      cover: fixCover(pick(raw, ['pic', 'img', 'cover', 'list_pic'])),
+      trackCount: count,
+      description: count > 0 ? `共 ${count} 首` : undefined,
+    });
+  }
+  return out;
+}
+
+/** 按集合 id 拉取歌曲（歌单 / 用户歌单详情共用）。 */
+async function fetchCollectionTracks(
+  ctx: PluginCtx,
+  collectionId: string,
+  page: number,
+): Promise<Page<Track>> {
+  const response = await kgRequest(ctx, {
+    url: '/pubsongs/v2/get_other_list_file_nofilt',
+    method: 'GET',
+    params: {
+      area_code: 1,
+      begin_idx: (page - 1) * PAGE_SIZE,
+      plat: 1,
+      type: 1,
+      mode: 1,
+      personal_switch: 1,
+      extend_fields: 'abtags,hot_cmt,popularization',
+      pagesize: PAGE_SIZE,
+      global_collection_id: collectionId,
+    },
+  });
+  const list = findTrackArray(response?.data);
+  return { items: mapTracks(list), hasMore: list.length >= PAGE_SIZE };
+}
+
+export async function getRecommend(ctx: PluginCtx): Promise<RecommendGroup[]> {
+  const groups: RecommendGroup[] = [
+    {
+      title: '每日推荐',
+      items: [{ id: 'recom', title: '每日推荐', description: '按你的口味每日更新' }],
+    },
+  ];
+  if (readSetting(ctx, 'token') && readSetting(ctx, 'userid')) {
+    const mine: Sheet[] = [
+      { id: 'history', title: '最近收听', description: '最近播放的歌曲' },
+    ];
+    try {
+      mine.push(...(await fetchUserPlaylists(ctx)));
+    } catch (error) {
+      ctx.log.warn('获取我的歌单失败', String(error));
+    }
+    groups.push({ title: '我的音乐', items: mine });
+  }
+  return groups;
+}
+
+/** 播放上报：写入酷狗「最近收听」。未登录或缺少字段时静默返回。 */
+export async function reportPlay(
+  ctx: PluginCtx,
+  params: { track: Track },
+): Promise<void> {
+  const token = readSetting(ctx, 'token');
+  const userid = readSetting(ctx, 'userid');
+  if (!token || !userid) return;
+  const extra = (params.track?.extra ?? {}) as AnyRecord;
+  const mixsongid = toNumber(
+    pick(extra, ['album_audio_id', 'mixsongid', 'audio_id']),
+  );
+  if (!mixsongid || mixsongid <= 0) return;
+  try {
+    await kgRequest(ctx, {
+      url: '/playhistory/v1/upload_songs',
+      method: 'POST',
+      params: { plat: 3 },
+      data: {
+        songs: [
+          {
+            mxid: mixsongid,
+            op: 1,
+            ot: Math.floor(Date.now() / 1000),
+            pc: 1,
+          },
+        ],
+        token,
+        userid,
+      },
+    });
+  } catch (error) {
+    ctx.log.warn('播放历史上报失败', String(error));
+  }
+}
+
+// ---------- 歌单推荐 ----------
+
+const FALLBACK_TAGS = [
+  '全部',
+  '流行',
+  '摇滚',
+  '民谣',
+  '电子',
+  '说唱',
+  '轻音乐',
+  '古典',
+  '影视',
+  '二次元',
+  '爵士',
+  '乡村',
+  '金属',
+  'R&B',
+];
+
+function collectTags(node: any, out: Tag[], depth = 0): Tag[] {
+  if (!node || depth > 4) return out;
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i += 1) collectTags(node[i], out, depth + 1);
+    return out;
+  }
+  if (typeof node === 'object') {
+    const id = pick(node, ['tag_id', 'tagid', 'id']);
+    const title = pick(node, ['tag_name', 'tagname', 'name', 'title']);
+    if (id !== undefined && title !== undefined) {
+      const idText = String(id);
+      if (!out.some((tag) => tag.id === idText)) out.push({ id: idText, title: toText(title) });
+    }
+    const keys = Object.keys(node);
+    for (let i = 0; i < keys.length; i += 1) {
+      const value = node[keys[i]];
+      if (value && typeof value === 'object') collectTags(value, out, depth + 1);
+    }
+  }
+  return out;
+}
+
+export async function getRecommendSheetTags(
+  ctx: PluginCtx,
+): Promise<{ pinned: Tag[]; groups: { title: string; tags: Tag[] }[] }> {
+  const groups: { title: string; tags: Tag[] }[] = [];
+  try {
+    const response = await kgRequest(ctx, {
+      url: '/pubsongs/v1/get_tags_by_type',
+      method: 'POST',
+      data: { tag_type: 'collection', tag_id: 0, source: 3 },
+    });
+    const tags = collectTags(response?.data, []);
+    if (tags.length > 0) groups.push({ title: '歌单分类', tags });
+  } catch (error) {
+    ctx.log.warn('获取歌单分类失败', String(error));
+  }
+
+  if (groups.length === 0) {
+    groups.push({
+      title: '热门分类',
+      tags: FALLBACK_TAGS.map((title, index) => ({ id: String(index + 1), title })),
+    });
+  }
+  return { pinned: [{ id: '0', title: '推荐' }], groups };
+}
+
+function collectSheets(node: any, out: Sheet[], depth = 0): Sheet[] {
+  if (!node || depth > 5) return out;
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i += 1) collectSheets(node[i], out, depth + 1);
+    return out;
+  }
+  if (typeof node === 'object') {
+    const id = pick(node, ['specialid', 'special_id', 'global_collection_id', 'globalCollectionId']);
+    const title = pick(node, ['specialname', 'special_name', 'title', 'name']);
+    if (id !== undefined && title !== undefined) {
+      const idText = String(id);
+      if (!out.some((sheet) => sheet.id === idText)) {
+        out.push({
+          id: idText,
+          title: toText(title),
+          cover: fixCover(pick(node, ['imgurl', 'img_9', 'cover', 'image'])),
+          creator: toText(pick(node, ['nickname', 'creator'])) || undefined,
+          trackCount: toNumber(pick(node, ['songcount', 'song_count', 'track_count'])),
+          description: toText(pick(node, ['introduction', 'description'])) || undefined,
+        });
+      }
+    }
+    const keys = Object.keys(node);
+    for (let i = 0; i < keys.length; i += 1) {
+      const value = node[keys[i]];
+      if (value && typeof value === 'object') collectSheets(value, out, depth + 1);
+    }
+  }
+  return out;
+}
+
+async function requestRecommendSheets(
+  ctx: PluginCtx,
+  categoryId: number,
+  page: number,
+): Promise<Sheet[]> {
+  const clienttime = Math.floor(Date.now() / 1000);
+  const dev = getDevice();
+  try {
+    const response = await kgRequest(ctx, {
+      url: '/v2/special_recommend',
+      method: 'POST',
+      router: 'specialrec.service.kugou.com',
+      data: {
+        appid: APPID,
+        mid: dev.mid,
+        clientver: CLIENTVER,
+        platform: 'android',
+        clienttime,
+        userid: 0,
+        module_id: 1,
+        page,
+        pagesize: PAGE_SIZE,
+        key: signParamsKey(clienttime, APPID, CLIENTVER),
+        special_recommend: {
+          withtag: 1,
+          withsong: 1,
+          sort: 1,
+          ugc: 1,
+          is_selected: 0,
+          withrecommend: 1,
+          area_code: 1,
+          categoryid: categoryId,
+        },
+        req_multi: 1,
+        retrun_min: 5,
+        return_special_falg: 1,
+      },
+    });
+    return collectSheets(response?.data, []);
+  } catch (error) {
+    ctx.log.warn('推荐歌单获取失败', String(error));
+    return [];
+  }
+}
+
+export async function getRecommendSheetsByTag(
+  ctx: PluginCtx,
+  params: { tag: Tag; page: number },
+): Promise<Page<Sheet>> {
+  const page = Math.max(1, toNumber(params.page) || 1);
+  // 歌单分类接口返回的 tag_id 与推荐接口的 categoryid 并非同一套体系，
+  // 按 tag 取不到时退回“推荐”分类，保证分类页有内容。
+  const categoryId = toNumber(params.tag?.id) ?? 0;
+  let sheets = await requestRecommendSheets(ctx, categoryId, page);
+  if (sheets.length === 0 && categoryId !== 0) {
+    sheets = await requestRecommendSheets(ctx, 0, page);
+  }
+
+  if (sheets.length === 0) {
+    // 兜底：把排行榜当歌单展示，保证分类页不空白。
+    const groups = await getTopLists(ctx);
+    sheets = [];
+    for (let i = 0; i < groups.length; i += 1) {
+      const tops = groups[i].items;
+      for (let j = 0; j < tops.length; j += 1) {
+        const top = tops[j];
+        sheets.push({
+          id: top.id,
+          title: top.title,
+          cover: top.cover,
+          description: top.description,
+        });
+      }
+    }
+  }
+
+  return { items: sheets, hasMore: false };
+}
+
+// ---------- 歌单详情 ----------
+
+export async function getMusicSheetInfo(
+  ctx: PluginCtx,
+  params: { sheet: Sheet; page: number },
+): Promise<Page<Track>> {
+  const page = Math.max(1, toNumber(params.page) || 1);
+  const id = toText(params.sheet?.id);
+  if (!id) return { items: [], hasMore: false };
+
+  // 推荐位伪 id：与榜单/歌单共用 Sheet 语义，详情在插件内路由。
+  if (id === 'recom') {
+    return { items: await fetchDailyRecommend(ctx), hasMore: false };
+  }
+  if (id === 'history') {
+    return { items: await fetchUserHistory(ctx), hasMore: false };
+  }
+  if (id.startsWith('pl:')) {
+    return fetchCollectionTracks(ctx, id.slice(3), page);
+  }
+
+  if (id.startsWith('collection')) {
+    return fetchCollectionTracks(ctx, id, page);
+  }
+
+  const response = await ctx.http.getJson('http://mobilecdn.kugou.com/api/v3/special/song', {
+    params: { format: 'json', specialid: id, page, pagesize: PAGE_SIZE, total: 1 },
+    headers: { 'User-Agent': WEB_UA },
+  });
+  const data = response?.data ?? {};
+  const list = Array.isArray(data.info) ? data.info : findTrackArray(data);
+  return {
+    items: mapTracks(list),
+    hasMore: data.total !== undefined ? hasMoreByTotal(data.total, page, PAGE_SIZE) : list.length >= PAGE_SIZE,
+  };
+}
+
+// ---------- 歌手 / 专辑 ----------
+
+export async function getArtistWorks(
+  ctx: PluginCtx,
+  params: { artist: Artist; page: number; type: 'music' | 'album' },
+): Promise<Page<Track | Album>> {
+  const page = Math.max(1, toNumber(params.page) || 1);
+  const singerId = toText(params.artist?.id);
+  if (!singerId) return { items: [], hasMore: false };
+
+  if (params.type === 'album') {
+    const response = await ctx.http.getJson('http://mobilecdn.kugou.com/api/v3/singer/album', {
+      params: { format: 'json', singerid: singerId, page, pagesize: PAGE_SIZE, sort: 1 },
+      headers: { 'User-Agent': WEB_UA },
+    });
+    const data = response?.data ?? {};
+    const list = Array.isArray(data.info) ? data.info : [];
+    const items: Album[] = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const raw = list[i];
+      const id = pick(raw, ['albumid', 'album_id']);
+      if (id === undefined) continue;
+      items.push({
+        id: String(id),
+        title: toText(pick(raw, ['albumname', 'album_name'])),
+        artists: [toText(params.artist?.name)].filter(Boolean),
+        cover: fixCover(pick(raw, ['imgurl', 'cover'])),
+        publishDate: toText(pick(raw, ['publishtime', 'publish_time'])).slice(0, 10) || undefined,
+        trackCount: toNumber(pick(raw, ['songcount', 'song_count'])),
+      });
+    }
+    return {
+      items,
+      hasMore: data.total !== undefined ? hasMoreByTotal(data.total, page, PAGE_SIZE) : list.length >= PAGE_SIZE,
+    };
+  }
+
+  const response = await ctx.http.getJson('http://mobilecdn.kugou.com/api/v3/singer/song', {
+    params: { format: 'json', singerid: singerId, page, pagesize: PAGE_SIZE, sort: 1 },
+    headers: { 'User-Agent': WEB_UA },
+  });
+  const data = response?.data ?? {};
+  const list = Array.isArray(data.info) ? data.info : findTrackArray(data);
+  return {
+    items: mapTracks(list),
+    hasMore: data.total !== undefined ? hasMoreByTotal(data.total, page, PAGE_SIZE) : list.length >= PAGE_SIZE,
+  };
+}
+
+export async function getAlbumInfo(
+  ctx: PluginCtx,
+  params: { album: Album; page: number },
+): Promise<Page<Track>> {
+  const page = Math.max(1, toNumber(params.page) || 1);
+  const albumId = toText(params.album?.id);
+  if (!albumId) return { items: [], hasMore: false };
+
+  const response = await ctx.http.getJson('http://mobilecdn.kugou.com/api/v3/album/song', {
+    params: { format: 'json', albumid: albumId, page, pagesize: PAGE_SIZE, sid: -1 },
+    headers: { 'User-Agent': WEB_UA },
+  });
+  const data = response?.data ?? {};
+  const list = Array.isArray(data.info) ? data.info : findTrackArray(data);
+  return {
+    items: mapTracks(list),
+    hasMore: data.total !== undefined ? hasMoreByTotal(data.total, page, PAGE_SIZE) : list.length >= PAGE_SIZE,
+  };
+}
+
+// ---------- 歌曲详情 / 评论 ----------
+
+export async function getMusicInfo(
+  ctx: PluginCtx,
+  params: { track: Track },
+): Promise<Track> {
+  const extra = (params.track.extra ?? {}) as AnyRecord;
+  const hash = toText(extra.hash || params.track.id).toLowerCase();
+  if (!hash) return params.track;
+
+  const info = await fetchSongInfo(ctx, hash);
+  if (!info || !toText(info.hash || info.req_hash)) return params.track;
+
+  let title = toText(info.songName || info.fileName);
+  let artists = splitArtists(info.singerName);
+  if (artists.length === 0 && title.includes(' - ')) {
+    const pieces = title.split(' - ');
+    artists = [pieces[0].trim()];
+    title = pieces.slice(1).join(' - ').trim();
+  }
+
+  return {
+    id: hash,
+    title: title || params.track.title,
+    artists: artists.length > 0 ? artists : params.track.artists,
+    album: params.track.album,
+    duration: toNumber(info.timeLength) ?? params.track.duration,
+    cover: fixCover(info.album_img) || fixCover(info.imgUrl) || params.track.cover,
+    extra: {
+      ...extra,
+      hash,
+      album_id: toNumber(info.albumid ?? info.req_albumid) ?? toNumber(extra.album_id) ?? 0,
+      album_audio_id:
+        toNumber(info.album_audio_id ?? info.audio_id) ?? toNumber(extra.album_audio_id) ?? 0,
+    },
+  };
+}
+
+export async function getMusicComments(
+  ctx: PluginCtx,
+  params: { track: Track; page: number; sort: string },
+): Promise<Page<Comment>> {
+  const extra = (params.track.extra ?? {}) as AnyRecord;
+  const hash = toText(extra.hash || params.track.id).toLowerCase();
+  const page = Math.max(1, toNumber(params.page) || 1);
+  if (!hash) return { items: [], hasMore: false };
+
+  // 概念版评论接口：GET gateway/index.php，x-router 指向评论服务，key = MD5(appid+salt+clientver+clienttime)。
+  const clienttime = Math.floor(Date.now() / 1000);
+  const key = md5(`${COMMENT_APPID}${COMMENT_SALT}${COMMENT_CLIENTVER}${clienttime}`);
+  const response = await ctx.http.getJson('https://gateway.kugou.com/index.php', {
+    params: {
+      r: 'comments/getCommentWithLike',
+      code: 'articulossong',
+      extdata: hash,
+      childrenname: toText(params.track.title),
+      p: page,
+      pagesize: PAGE_SIZE,
+      kugouid: 0,
+      ver: 6,
+      clienttoken: readSetting(ctx, 'token'),
+      appid: COMMENT_APPID,
+      clientver: COMMENT_CLIENTVER,
+      mid: '',
+      clienttime,
+      key,
+      uuid: '-',
+      dfid: '-',
+    },
+    headers: { 'x-router': COMMENT_ROUTER, 'User-Agent': WEB_UA },
+    timeout: 20000,
+  });
+
+  const body = response && typeof response === 'object' ? response : {};
+  const list = Array.isArray(body.list) ? body.list : [];
+  const items: Comment[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const raw = list[i];
+    const like = raw?.like;
+    items.push({
+      id: toText(pick(raw, ['id', 'comment_id'])),
+      user: toText(pick(raw, ['user_name', 'nickname', 'username'])),
+      avatar: fixCover(pick(raw, ['user_pic', 'user_avatar', 'avatar'])),
+      content: toText(pick(raw, ['content', 'comment'])),
+      time: parseKgTime(pick(raw, ['addtime', 'time', 'create_time'])),
+      likedCount:
+        toNumber(pick(like, ['likenum', 'count', 'like']))
+        ?? toNumber(pick(raw, ['like', 'liked_count', 'praise_num'])),
+    });
+  }
+  const total = toNumber(body.count);
+  return {
+    items,
+    hasMore: total !== undefined ? page * PAGE_SIZE < total : list.length >= PAGE_SIZE,
+  };
+}
+
+// ---------- 导入 ----------
+
+export async function importMusicSheet(
+  ctx: PluginCtx,
+  params: { url: string },
+): Promise<Track[]> {
+  const url = toText(params.url);
+  const matched =
+    url.match(/(?:specialid|special_id|special|plist|list)[=/](\d{4,})/i) ||
+    url.match(/[?&](?:id|listid)=(\d{4,})/i) ||
+    url.match(/(\d{6,})/);
+  if (!matched) throw ctx.error('UNSUPPORTED', '暂不支持该歌单链接，请粘贴酷狗歌单分享链接');
+
+  const sheetId = matched[1];
+  const all: Track[] = [];
+  let page = 1;
+  let more = true;
+  while (more && page <= 20) {
+    const current = await getMusicSheetInfo(ctx, { sheet: { id: sheetId, title: '' }, page });
+    all.push(...current.items);
+    more = current.hasMore && current.items.length > 0;
+    page += 1;
+  }
+  if (all.length === 0) throw ctx.error('NOT_FOUND', '歌单为空或链接已失效');
+  return all;
+}
+
+export async function importMusicItem(
+  ctx: PluginCtx,
+  params: { url: string },
+): Promise<Track | null> {
+  const url = toText(params.url);
+  const matched = url.match(/([0-9a-f]{32})/i);
+  if (!matched) throw ctx.error('UNSUPPORTED', '暂不支持该歌曲链接，请粘贴包含 hash 的酷狗分享链接');
+
+  const hash = matched[1].toLowerCase();
+  // mobilecdn 的 song/detail 已返回 Access Deny，改用官方播放信息接口拿歌曲元数据。
+  const info = await fetchSongInfo(ctx, hash);
+  if (!info || !toText(info.hash || info.req_hash)) throw ctx.error('NOT_FOUND', '未找到该歌曲');
+
+  let title = toText(info.songName || info.fileName);
+  let artists = splitArtists(info.singerName);
+  if (artists.length === 0 && title.includes(' - ')) {
+    const pieces = title.split(' - ');
+    artists = [pieces[0].trim()];
+    title = pieces.slice(1).join(' - ').trim();
+  }
+
+  return {
+    id: hash,
+    title: title || hash,
+    artists,
+    album: toText(info.album_name || info.albumName) || undefined,
+    duration: toNumber(info.timeLength),
+    cover: fixCover(info.album_img) || fixCover(info.imgUrl),
+    extra: {
+      hash,
+      album_id: toNumber(info.albumid ?? info.req_albumid) ?? 0,
+      album_audio_id: toNumber(info.album_audio_id ?? info.audio_id) ?? 0,
+    },
+  };
+}

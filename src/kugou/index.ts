@@ -1,5 +1,6 @@
-// 酷狗音乐插件（PM v1）。
+// 酷狗音乐插件（标准版平台参数，PM v1）。
 // 规范：docs/plugin-format.md。产物为单文件 dist/kugou.js。
+// 与「酷狗概念版」实现独立，平台参数各自维护，互不影响。
 
 import {
   getAlbumInfo,
@@ -26,15 +27,15 @@ import {
 } from './api';
 
 pm.definePlugin({
-  id: 'pm.source.kg',
+  id: 'pm.source.kugou',
   name: '酷狗音乐',
-  version: '1.0.8',
+  version: '1.1.0',
   apiVersion: 1,
   author: 'pomelo',
   description: '酷狗音乐音源：搜索、取链、歌词、榜单、歌单、歌手与专辑、评论、导入',
   update: {
-    url: 'https://gh-proxy.com/https://raw.githubusercontent.com/rangdl/pomelo-plugin/refs/heads/main/dist/kugou.js',
-    log: 'v1.0.8：推荐位支持分组（每日推荐 / 我的音乐）；修复最近收听与我的歌单点开为空（字段解包与曲名/歌手归一）；时长统一为秒。',
+    url: 'https://raw.githubusercontent.com/rangdl/pomelo-plugin/refs/heads/main/dist/kugou.js',
+    log: 'v1.1.0：酷狗音乐改为标准版平台参数（appid 1005），与酷狗概念版拆成两个独立插件；更新地址统一为 GitHub raw。',
   },
   sources: [
     {

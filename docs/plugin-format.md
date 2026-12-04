@@ -76,7 +76,7 @@ pm.definePlugin({
 | `description` | string | 否 | 简介 |
 | `homepage` | string | 否 | 项目主页，仅 https |
 | `icon` | string | 否 | 列表头像，仅 https URL（v1 不做包内图标文件） |
-| `update` | `{ url, changelogUrl? }` | 否 | 更新检查地址（返回同格式 `.js`）与更新日志页 |
+| `update` | `{ url, changelogUrl?, log? }` | 否 | 更新检查地址（返回同格式 `.js`，必须使用 GitHub raw 地址）、更新日志页，以及本次版本的更新说明 `log`（宿主发现新版本时展示） |
 | `capabilities` | string[] | 是 | 实现的方法名，只允许第 6 节列出的方法（14 个标准方法 + 可选方法：登录方法、`getRecommend`、`reportPlay`） |
 | `login` | object | 否 | 登录方式声明，见 6.1 |
 | `searchTypes` | string[] | 否 | `music` / `sheet` / `artist` / `album`，缺省全部 |
@@ -477,6 +477,9 @@ v1 记录的主键 `id` 直接取声明的 `id`；不做任何平台名推断。
 - 更新保留：`enabled`、`allowFallback`、用户设置值、排序位置。
 - 设置合并规则：同 `key` 同 `type` 保留旧值；`type` 变化重置为 `default`；schema 删除的 key 丢弃。
 - `changelogUrl` 存在时详情页展示“查看更新日志”。
+- `update.url` 统一使用 GitHub raw 地址
+  （`https://raw.githubusercontent.com/<owner>/<repo>/refs/heads/main/dist/<file>.js`），
+  不使用 gh-proxy 等加速代理。
 
 ## 10. 构建规范
 

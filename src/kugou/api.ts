@@ -30,13 +30,13 @@ import {
   signatureWeb,
 } from './crypto';
 
-// 概念版（lite）平台参数，对齐参考项目 platform=lite：appid 3116 / clientver 11440。
-const APPID = 3116;
-const CLIENTVER = 11440;
-// 评论接口走酷狗概念版（lite）的网关参数，签名盐与标准版不同。
-const COMMENT_APPID = 3116;
-const COMMENT_CLIENTVER = 11440;
-const COMMENT_SALT = 'LnT6xpN3khm36zse0QzvmgTZ3waWdRSA';
+// 标准版平台参数，对齐参考项目默认 platform：appid 1005 / clientver 20489。
+const APPID = 1005;
+const CLIENTVER = 20489;
+// 评论接口与取链使用同一平台的网关参数与签名盐。
+const COMMENT_APPID = 1005;
+const COMMENT_CLIENTVER = 20489;
+const COMMENT_SALT = 'OIlwieks28dk2k092lksi2UIkp';
 const COMMENT_ROUTER = 'm.comment.service.kugou.com';
 const ANDROID_UA = 'Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi';
 const WEB_UA =
@@ -57,7 +57,7 @@ function getDevice(): DeviceInfo {
       dfid: randomString(24),
       // mid 必须由同一个 guid 推导（参考项目 calculateMid），否则设备注册会返回 invalid appid。
       mid: hexToDecimal(md5(guid)),
-      // 概念版登录体需要 dev（10 位大写）与设备标识，参考项目由服务端随机生成。
+      // 登录体需要 dev（10 位大写）与设备标识，参考项目由服务端随机生成。
       dev: randomString(10).toUpperCase(),
       guid,
       mac: '02:00:00:00:00:00',
@@ -754,7 +754,6 @@ async function loginBySms(
     .rsaEncryptHex(JSON.stringify({ clienttime_ms: clienttime, key: session.tempKey }), RSA_PUBLIC_KEY_PEM)
     .toUpperCase();
   const masked = `${mobile.slice(0, 2)}*****${mobile.slice(10, 11)}`;
-  const dfid = deviceDfid();
   const response = await postLogin(
     ctx,
     'https://loginserviceretry.kugou.com/v7/login_by_verifycode',
@@ -766,14 +765,12 @@ async function loginBySms(
       key: signParamsKey(clienttime, APPID, CLIENTVER),
       pk,
       params: encrypted,
-      dfid: dfid || '-',
-      dev: getDevice().dev,
-      gitversion: '5f0b7c4',
-      t1: liteT1(ctx),
-      t2: liteT2(ctx),
+      t1: 0,
+      t2: 0,
+      t3: LOGIN_T3,
     },
     {
-      'User-Agent': 'Android16-1070-11440-130-0-LOGIN-wifi',
+      'User-Agent': 'Android16-1070-20489-130-0-LOGIN-wifi',
       'support-calm': '1',
     },
   );
@@ -804,29 +801,9 @@ async function loginByToken(
 
 // ---- 自动续期 ----
 
-// 概念版（lite）p3 加密密钥，来自参考项目 login_token.js 的 isLite 分支。
-const REFRESH_KEY = 'c24f74ca2820225badc01946dba4fdf7';
-const REFRESH_IV = 'adc01946dba4fdf7';
-const LITE_T2_KEY = 'fd14b35e3f81af3817a20ae7adae7020';
-const LITE_T2_IV = '17a20ae7adae7020';
-const LITE_T1_KEY = '5e4ef500e9597fe004bd09a46d8add98';
-const LITE_T1_IV = '04bd09a46d8add98';
-
-/** 概念版登录体的设备指纹 t2。 */
-function liteT2(ctx: PluginCtx): string {
-  const info = getDevice();
-  return aesHex(
-    ctx,
-    `${info.guid}|0f607264fc6318a92b9e13c65db7cd3c|${info.mac}|${info.dev}|${Date.now()}`,
-    LITE_T2_KEY,
-    LITE_T2_IV,
-  );
-}
-
-/** 概念版登录体的 t1。 */
-function liteT1(ctx: PluginCtx): string {
-  return aesHex(ctx, `|${Date.now()}`, LITE_T1_KEY, LITE_T1_IV);
-}
+// 标准版 p3 加密密钥，来自参考项目 login_token.js 的标准版分支。
+const REFRESH_KEY = '90b8382a1bb4ccdcf063102053fd75b8';
+const REFRESH_IV = 'f063102053fd75b8';
 
 /**
  * 用 token 换一次账号信息（`/v5/login_by_token`），返回解密后的 data。
@@ -860,11 +837,10 @@ async function refreshAccount(
     if (!dfid) dfid = '-';
     const response = await postLogin(ctx, 'http://login.user.kugou.com/v5/login_by_token', {
       dfid: dfid || '-',
-      dev: getDevice().dev,
       p3,
       plat: 1,
-      t1: liteT1(ctx),
-      t2: liteT2(ctx),
+      t1: 0,
+      t2: 0,
       t3: LOGIN_T3,
       pk,
       params,
@@ -934,11 +910,11 @@ export async function loginLogout(): Promise<Record<string, never>> {
 
 // ---------- 取链 ----------
 
-// 概念版（lite）RSA 公钥，来自参考项目 util/crypto.js 的 publicLiteRasKey。
+// 标准版 RSA 公钥，来自参考项目 util/crypto.js 的 publicRasKey。
 const RSA_PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
-MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDECi0Np2UR87scwrvTr72L6oO01rBbbBPriSDFPxr3Z5syug0O24QyQO8bg27+0+4kBzTBTBOZ/WWU0WryL1JSXRTXLgFVxtzIY41Pe7lPOgsfTCn5kZcvKhYKJesKnnJDNr5/abvTGf+rHG3YRwsCHcQ08/q6ifSioBszvb3QiwIDAQAB
+MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDIAG7QOELSYoIJvTFJhMpe1s/gbjDJX51HBNnEl5HXqTW6lQ7LC8jr9fWZTwusknp+sVGzwd40MwP6U5yDE27M/X1+UR4tvOGOqp94TJtQ1EPnWGWXngpeIW5GxoQGao1rmYWAu6oi1z9XkChrsUdC6DJE5E221wf/4WLFxwAtRQIDAQAB
 -----END PUBLIC KEY-----`;
-const KEY_SALT = '185672dd44712f60bb1736df5a377e82';
+const KEY_SALT = '57ae12eb6890223e355ccfcb74edf70d';
 const TRACKER_HEADERS: Record<string, string> = {
   'User-Agent': ANDROID_UA,
   'x-router': 'trackercdn.kugou.com',
@@ -983,7 +959,7 @@ function pickV5Quality(extra: AnyRecord, quality: string): { quality: number | s
   return { quality: 128, hash: file };
 }
 
-/** `/v6/priv_url` 的 tracker key 固定盐（与官方客户端一致）。 */
+/** `/v6/priv_url` 的 tracker key 固定盐，参考项目对两个平台都写死该值。 */
 const PRIV_KEY_SALT = '185672dd44712f60bb1736df5a377e82';
 
 /**
@@ -1163,7 +1139,7 @@ function extractPrivSource(
 /**
  * 登录态取链（参考项目 `/song/url/auth` 的做法）：
  * `/v1/user_verify` 拿用户级 auth → `/v1/authorization` 拿曲目级 auth + open_time
- * → `/tracker/v5/url` 返回明文地址。概念版会员可直接取 320k/flac。
+ * → `/tracker/v5/url` 返回明文地址。会员可直接取 320k/flac。
  */
 function authQuality(quality: string): number | string {
   const token = normalizeQuality(quality);
@@ -1236,16 +1212,16 @@ async function fetchAuthUrl(
         open_time: songAuth.openTime,
         ptype: 0,
         need_ogg: 1,
-        page_id: 967177915,
+        page_id: 151369488,
         auth: songAuth.auth,
         mtype: 0,
         quality: qualities[i],
         album_audio_id: albumAudioId,
         behavior: 'play',
-        pid: 411,
+        pid: 2,
         module_id: 51,
         cmd: 26,
-        ppage_id: '356753938,823673182,967485191',
+        ppage_id: '463467626,350369493,788954147',
         clientver: 11561,
         pidversion: 3001,
         cdnBackup: 1,
@@ -1298,7 +1274,7 @@ async function fetchUserAuth(ctx: PluginCtx): Promise<string> {
       mid: dev.mid,
       uuid: '-',
       appid: APPID,
-      clientver: 11430,
+      clientver: CLIENTVER,
       clienttime,
       platid: 1,
       module_id: 51,
@@ -1425,16 +1401,16 @@ async function fetchV5Url(ctx: PluginCtx, extra: AnyRecord, quality: string): Pr
       hash: picked.hash,
       ssa_flag: 'is_fromtrack',
       version: 11430,
-      // 概念版（lite）平台参数，与 song_url.js 的 platform=lite 分支一致。
-      page_id: 967177915,
+      // 标准版平台参数，与 song_url.js 的默认分支一致。
+      page_id: 151369488,
       quality: picked.quality,
       album_audio_id: toNumber(extra.album_audio_id) ?? 0,
       behavior: 'play',
-      pid: 411,
+      pid: 2,
       cmd: 26,
       pidversion: 3001,
       IsFreePart: 0,
-      ppage_id: '356753938,823673182,967485191',
+      ppage_id: '463467626,350369493,788954147',
       cdnBackup: 1,
       module: '',
     };
@@ -2156,7 +2132,7 @@ export async function getMusicComments(
   const page = Math.max(1, toNumber(params.page) || 1);
   if (!hash) return { items: [], hasMore: false };
 
-  // 概念版评论接口：GET gateway/index.php，x-router 指向评论服务，key = MD5(appid+salt+clientver+clienttime)。
+  // 评论接口：GET gateway/index.php，x-router 指向评论服务，key = MD5(appid+salt+clientver+clienttime)。
   const clienttime = Math.floor(Date.now() / 1000);
   const key = md5(`${COMMENT_APPID}${COMMENT_SALT}${COMMENT_CLIENTVER}${clienttime}`);
   const response = await ctx.http.getJson('https://gateway.kugou.com/index.php', {

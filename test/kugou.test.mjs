@@ -6,15 +6,16 @@ import vm from 'node:vm';
 import { createMockCtx } from './mock-ctx.mjs';
 
 const bundled = readFileSync(new URL('../dist/kugou.js', import.meta.url), 'utf8');
+const bundledConcept = readFileSync(new URL('../dist/kugou-concept.js', import.meta.url), 'utf8');
 
-function loadPlugin() {
+function loadPlugin(source = bundled, filename = 'kugou.js') {
   let config = null;
   globalThis.pm = {
     definePlugin(value) {
       config = value;
     },
   };
-  vm.runInThisContext(bundled, { filename: 'kugou.js' });
+  vm.runInThisContext(source, { filename });
   assert.ok(config, '插件必须顶层调用 pm.definePlugin');
   return config;
 }
@@ -22,13 +23,35 @@ function loadPlugin() {
 test('声明字段合法', () => {
   const config = loadPlugin();
   assert.equal(config.apiVersion, 1);
-  assert.equal(config.id, 'pm.source.kg');
+  assert.equal(config.id, 'pm.source.kugou');
+  assert.equal(config.name, '酷狗音乐');
   assert.match(config.id, /^pm\.[a-z0-9]+(\.[a-z0-9-]+)*$/);
   assert.ok(Array.isArray(config.sources) && config.sources.length > 0);
   assert.equal(config.sources[0].key, 'kg');
   for (const method of config.capabilities) {
     assert.equal(typeof config[method], 'function', `${method} 必须实现`);
   }
+});
+
+test('酷狗音乐与酷狗概念版互相独立', () => {
+  const music = loadPlugin();
+  const concept = loadPlugin(bundledConcept, 'kugou-concept.js');
+  assert.equal(concept.id, 'pm.source.kugou-concept');
+  assert.equal(concept.name, '酷狗概念版');
+  assert.deepEqual(music.capabilities, concept.capabilities);
+  assert.deepEqual(music.sources, concept.sources);
+  assert.equal(music.version, concept.version);
+  // 更新地址必须是 GitHub raw，且各自指向自己的产物。
+  for (const config of [music, concept]) {
+    assert.match(config.update.url, /^https:\/\/raw\.githubusercontent\.com\//);
+  }
+  assert.ok(music.update.url.endsWith('/dist/kugou.js'));
+  assert.ok(concept.update.url.endsWith('/dist/kugou-concept.js'));
+  // 两套实现各自打包平台参数，不能互相夹杂。
+  assert.ok(bundled.includes('OIlwieks28dk2k092lksi2UIkp'));
+  assert.ok(!bundled.includes('LnT6xpN3khm36zse0QzvmgTZ3waWdRSA'));
+  assert.ok(bundledConcept.includes('LnT6xpN3khm36zse0QzvmgTZ3waWdRSA'));
+  assert.ok(!bundledConcept.includes('OIlwieks28dk2k092lksi2UIkp'));
 });
 
 test('搜索音乐返回 Page<Track>', async () => {
@@ -213,7 +236,7 @@ test('扫码登录返回会话与二维码', async () => {
   assert.match(start.url, /qrcode=qr-key/);
 });
 
-test('评论走概念版网关并归一化', async () => {
+test('评论走网关并归一化', async () => {
   const config = loadPlugin();
   const ctx = createMockCtx({
     routes: {

@@ -207,11 +207,11 @@ export type PluginConfig = {
     ctx: PluginCtx,
     params: Record<string, never>,
   ) => Promise<TopList[] | TopListGroup[]>;
-  /** 首页推荐位（可选）；每一项按歌单语义展示，详情复用 getMusicSheetInfo。 */
+  /** 首页推荐位（可选）；可按组返回，每一项按歌单语义展示，详情复用 getMusicSheetInfo。 */
   getRecommend?: (
     ctx: PluginCtx,
     params: Record<string, never>,
-  ) => Promise<Sheet[]>;
+  ) => Promise<Sheet[] | RecommendGroup[]>;
   /** 播放上报（可选）；宿主在曲目真正出声时调用一次，失败应静默。 */
   reportPlay?: (ctx: PluginCtx, params: { track: Track }) => Promise<void>;
   getTopListDetail?: (
