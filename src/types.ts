@@ -171,18 +171,39 @@ export type LoginResult = {
 };
 
 
+/** 权限：插件向宿主索要的资源。 */
+export type PluginPermission = 'network' | 'cache' | 'storage' | 'auth';
+
+/** 能力：插件向宿主提供的功能分组。 */
+export type PluginCapability =
+  | 'search'
+  | 'playback'
+  | 'lyric'
+  | 'trackInfo'
+  | 'comment'
+  | 'toplist'
+  | 'sheet'
+  | 'recommend'
+  | 'artist'
+  | 'album'
+  | 'import'
+  | 'login'
+  | 'report';
+
 export type PluginConfig = {
-  id: string;
   name: string;
   version: string;
-  apiVersion: 1;
+  apiVersion: '2.0.0';
   minHostVersion?: string;
   author?: string;
   description?: string;
   homepage?: string;
   icon?: string;
   update?: { url: string; changelogUrl?: string; log?: string };
-  capabilities: string[];
+  /** 向宿主索要的资源；未声明的资源被调用时宿主只告警。 */
+  permissions?: PluginPermission[];
+  /** 向宿主提供的功能分组；身份由 name + author 决定，无需再声明 id。 */
+  capabilities: PluginCapability[];
   searchTypes?: SearchType[];
   defaultSearchType?: SearchType;
   sources: Source[];

@@ -22,21 +22,19 @@ function loadPlugin(source = bundled, filename = 'kugou.js') {
 
 test('声明字段合法', () => {
   const config = loadPlugin();
-  assert.equal(config.apiVersion, 1);
-  assert.equal(config.id, 'pm.source.kugou');
+  assert.equal(config.apiVersion, '2.0.0');
+  assert.equal(config.id, undefined, 'id 由 name:author 推导，插件不再自报');
   assert.equal(config.name, '酷狗音乐');
-  assert.match(config.id, /^pm\.[a-z0-9]+(\.[a-z0-9-]+)*$/);
+  assert.ok(Array.isArray(config.permissions));
+  assert.ok(config.permissions.includes('network'));
   assert.ok(Array.isArray(config.sources) && config.sources.length > 0);
   assert.equal(config.sources[0].key, 'kg');
-  for (const method of config.capabilities) {
-    assert.equal(typeof config[method], 'function', `${method} 必须实现`);
-  }
 });
 
 test('酷狗音乐与酷狗概念版互相独立', () => {
   const music = loadPlugin();
   const concept = loadPlugin(bundledConcept, 'kugou-concept.js');
-  assert.equal(concept.id, 'pm.source.kugou-concept');
+  assert.equal(concept.id, undefined);
   assert.equal(concept.name, '酷狗概念版');
   assert.deepEqual(music.capabilities, concept.capabilities);
   assert.deepEqual(music.sources, concept.sources);
@@ -204,8 +202,8 @@ test('登录声明与统一入口', async () => {
       assert.ok(Array.isArray(method.fields) && method.fields.length > 0, 'form 必须声明 fields');
     }
   }
-  assert.ok(config.capabilities.includes('loginStart'));
-  assert.ok(config.capabilities.includes('loginPoll'));
+  assert.ok(config.capabilities.includes('login'));
+  
 
   const ctx = createMockCtx();
   const result = await config.loginStart(ctx, {
@@ -285,7 +283,7 @@ test('loginRefresh 未登录时抛 AUTH_REQUIRED', async () => {
 test('推荐位返回分组并按伪 id 路由', async () => {
   const config = loadPlugin();
   assert.equal(typeof config.getRecommend, 'function');
-  assert.ok(config.capabilities.includes('getRecommend'));
+  assert.ok(config.capabilities.includes('recommend'));
 
   const ctx = createMockCtx({
     routes: {
@@ -404,7 +402,7 @@ test('我的歌单曲目按 name/singerinfo/albuminfo 归一', async () => {
 test('reportPlay 未登录时静默返回', async () => {
   const config = loadPlugin();
   assert.equal(typeof config.reportPlay, 'function');
-  assert.ok(config.capabilities.includes('reportPlay'));
+  assert.ok(config.capabilities.includes('report'));
   const ctx = createMockCtx();
   await config.reportPlay(ctx, {
     track: { id: 'x', extra: { album_audio_id: 123 } },

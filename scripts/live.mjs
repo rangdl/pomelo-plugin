@@ -4,7 +4,7 @@
 //   node scripts/check.mjs dist/kugou.js --live --auth auth.json --delay 1200
 //
 // 规则：
-// - 按 `capabilities` 的声明顺序逐个调用；参数由前面的结果推导（搜索 → 曲目 / 歌手 / 专辑 / 歌单）；
+// - 按 `capabilities` 声明的功能分组展开成方法后逐个调用；参数由前面的结果推导（搜索 → 曲目 / 歌手 / 专辑 / 歌单）；
 // - 每次调用之间等待 `--delay` 毫秒（默认 800），避免触发平台限流；
 // - 需要登录的方法在未登录时记为 skip，不算失败；
 // - `reportPlay` 这类写入方法默认跳过，加 `--allow-write` 才真正执行；
@@ -12,6 +12,23 @@
 import { createHost } from '../host/index.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// 能力分组 → 组内方法，与宿主 PomeloDefinition.kPmCapabilities 保持一致。
+const CAPABILITY_METHODS = {
+  search: ['search'],
+  playback: ['getMediaSource'],
+  lyric: ['getLyric'],
+  trackInfo: ['getMusicInfo'],
+  comment: ['getMusicComments'],
+  toplist: ['getTopLists', 'getTopListDetail'],
+  sheet: ['getRecommendSheetTags', 'getRecommendSheetsByTag', 'getMusicSheetInfo'],
+  recommend: ['getRecommend'],
+  artist: ['getArtistWorks'],
+  album: ['getAlbumInfo'],
+  import: ['importMusicSheet', 'importMusicItem'],
+  login: ['loginStart', 'loginAction', 'loginPoll', 'loginLogout', 'loginRefresh'],
+  report: ['reportPlay'],
+};
 
 const LOGIN_METHODS = new Set([
   'loginStart',
@@ -64,7 +81,13 @@ export async function runLive(
   } = {},
 ) {
   const host = createHost({ plugin, settings, auth });
-  const declared = Array.isArray(plugin.capabilities) ? plugin.capabilities : [];
+  // 能力是功能分组，展开成方法名后再逐个真实调用。
+  const declaredCapabilities = Array.isArray(plugin.capabilities)
+    ? plugin.capabilities
+    : [];
+  const declared = declaredCapabilities.flatMap(
+    (capability) => CAPABILITY_METHODS[capability] ?? [],
+  );
   const results = [];
   const state = { track: null, artist: null, album: null, sheet: null, topList: null, tag: null };
   let called = 0;

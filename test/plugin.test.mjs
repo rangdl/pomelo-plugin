@@ -21,12 +21,17 @@ function loadPlugin() {
 
 test('声明字段合法', () => {
   const config = loadPlugin();
-  assert.equal(config.apiVersion, 1);
-  assert.match(config.id, /^pm\.[a-z0-9]+(\.[a-z0-9-]+)*$/);
-  assert.ok(Array.isArray(config.sources) && config.sources.length > 0);
-  for (const method of config.capabilities) {
-    assert.equal(typeof config[method], 'function', `${method} 必须实现`);
+  assert.equal(config.apiVersion, '2.0.0');
+  assert.equal(config.id, undefined, 'id 由 name:author 推导，插件不再自报');
+  assert.ok(Array.isArray(config.permissions), 'permissions 必须是数组');
+  for (const permission of config.permissions) {
+    assert.ok(
+      ['network', 'cache', 'storage', 'auth'].includes(permission),
+      `未知的权限名：${permission}`,
+    );
   }
+  assert.ok(Array.isArray(config.capabilities) && config.capabilities.length > 0);
+  assert.ok(Array.isArray(config.sources) && config.sources.length > 0);
 });
 
 test('搜索返回 Page<Track>', async () => {

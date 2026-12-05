@@ -57,32 +57,38 @@ Object.defineProperty(globalThis, 'pm', {
 
 ```js
 pm.definePlugin({
-  id: 'pm.source.demo',
   name: '示例音源',
   version: '1.0.0',
-  apiVersion: 1,
+  apiVersion: '2.0.0',
+  author: 'pomelo',
+  // 权限：向宿主索要的资源
+  permissions: ['network', 'cache'],
+  // 能力：向宿主提供的功能分组
+  capabilities: ['search', 'playback', 'lyric'],
   // …其余字段与方法
 });
 ```
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `id` | string | 是 | 反向域名形式，匹配 `^pm\.[a-z0-9]+(\.[a-z0-9-]+)*$`，≤ 64 字符；**发布后不可变** |
-| `name` | string | 是 | 显示名，≤ 32 字符；可随时改，不影响任何关联 |
+| `name` | string | 是 | 显示名，≤ 32 字符；与 `author` 共同决定插件身份 |
 | `version` | string | 是 | 插件版本，`x.y.z` 数字段；更新比较依据 |
-| `apiVersion` | number | 是 | 目前只接受 `1`；宿主不支持时拒绝安装并提示升级 App |
+| `apiVersion` | string | 是 | 三段式 API 版本，如 `'2.0.0'`；major 必须与宿主一致，minor 高于宿主时提示升级 App |
 | `minHostVersion` | string | 否 | 与 App 版本逐段数字比较，不满足拒绝安装并提示 |
-| `author` | string | 否 | 作者 |
+| `author` | string | 是 | 作者；与 `name` 共同决定插件身份，改名或换作者即视为另一个插件 |
 | `description` | string | 否 | 简介 |
 | `homepage` | string | 否 | 项目主页，仅 https |
 | `icon` | string | 否 | 列表头像，仅 https URL（v1 不做包内图标文件） |
 | `update` | `{ url, changelogUrl?, log? }` | 否 | 更新检查地址（返回同格式 `.js`，必须是可公开直链的 https 地址；仓库默认用 GitHub raw）、更新日志页，以及本次版本的更新说明 `log`（宿主发现新版本时展示） |
-| `capabilities` | string[] | 是 | 实现的方法名，只允许第 6 节列出的方法（14 个标准方法 + 可选方法：登录方法、`getRecommend`、`reportPlay`） |
+| `permissions` | string[] | 否 | 向宿主索要的资源，只允许 `network` / `cache` / `storage` / `auth`，见 4.3 |
+| `capabilities` | string[] | 是 | 向宿主提供的功能分组，只允许 13 个分组（`search` / `playback` / `lyric` / `trackInfo` / `comment` / `toplist` / `sheet` / `recommend` / `artist` / `album` / `import` / `login` / `report`），见 4.3 |
 | `login` | object | 否 | 登录方式声明，见 6.1 |
 | `searchTypes` | string[] | 否 | `music` / `sheet` / `artist` / `album`，缺省全部 |
 | `defaultSearchType` | string | 否 | 默认搜索 tab，缺省 `music` |
 | `sources` | Source[] | 是 | 音源声明，见下 |
 | `settings` | Setting[] | 否 | 设置表单 schema，见下 |
+
+> **插件身份由 `name` + `author` 推导**，形如 `pm.1a2b3c4d`（SHA-1 前 8 位）。不再声明 `id`：任何脚本都能自称别人的 id，改由名字与作者共同决定后，改名或换作者即视为另一个插件。
 
 ### 4.1 Source
 
@@ -112,20 +118,56 @@ type Setting =
 - `secret` 在 UI 掩码显示；v1 明文存储，加密后置。
 - 宿主在保存时校验 `required`、数字 `min/max`、`select` 范围；`ctx.settings` 拿到的一定是校验且转型后的值。
 
-### 4.3 声明校验
+### 4.3 权限与能力
+
+两个维度互不重叠：**权限**是插件向宿主索要的资源，**能力**是插件向宿主提供的功能。
+
+#### 权限（`permissions`）
+
+| 值 | 对应 API | 说明 |
+|---|---|---|
+| `network` | `ctx.http` | 发起 HTTP 请求 |
+| `cache` | `ctx.cache` | 运行时缓存，闲置失效，不跨重启 |
+| `storage` | `ctx.storage` | 持久化存储，跨重启保留，有配额 |
+| `auth` | `ctx.auth` | 读取宿主托管的登录凭证 |
+
+未声明的资源被调用时，宿主**记一条 warning 并继续执行**（当前阶段先观察，后续版本改为禁止）。所以漏写不会立刻坏，但会在宿主日志里留下 `插件未声明 xxx 权限` 的记录。
+
+#### 能力（`capabilities`）
+
+| 能力 | 组内方法（实现任意一个即可声明） |
+|---|---|
+| `search` | `search` |
+| `playback` | `getMediaSource` |
+| `lyric` | `getLyric` |
+| `trackInfo` | `getMusicInfo` |
+| `comment` | `getMusicComments` |
+| `toplist` | `getTopLists` / `getTopListDetail` |
+| `sheet` | `getRecommendSheetTags` / `getRecommendSheetsByTag` / `getMusicSheetInfo` |
+| `recommend` | `getRecommend` |
+| `artist` | `getArtistWorks` |
+| `album` | `getAlbumInfo` |
+| `import` | `importMusicSheet` / `importMusicItem` |
+| `login` | `loginStart` / `loginAction` / `loginPoll` / `loginLogout` / `loginRefresh`（必须含 `loginStart` 与 `loginPoll`） |
+| `report` | `reportPlay` |
+
+能力是给用户看的粗粒度概括，安装预览按它分组展示（"搜索 · 取链播放 · 歌词"）。
+
+### 4.4 声明校验
 
 安装时按顺序校验，任一步失败不落库，报错文案必须可指导用户：
 
 1. 捕获到恰好一次 `pm.definePlugin` 调用。
-2. `apiVersion` 受支持。
-3. `minHostVersion` 满足。
-4. `id` / `name` / `version` 格式合法。
+2. `name`（1-32 字符）、`author`（非空）、`version`（`x.y.z`）合法。
+3. `apiVersion` 是三段式；major 与宿主一致；minor 不高于宿主，否则提示升级 App。
+4. `minHostVersion` 满足。
 5. `sources` 非空，`key` 非空且各源 `key` 不重复。
-6. `capabilities` 每个值都在第 6 节的方法名内（标准方法或可选方法）。
-7. `capabilities` 声明的方法必须真实存在且为函数。
-8. 同一文件同时出现 `pm.definePlugin` 与 `module.exports` → 按 PM 处理并记 warning。
+6. `permissions` 每个值都在 4.3 的权限表内。
+7. `capabilities` 非空，每个值都在 4.3 的能力表内，且组内至少一个方法真实导出。
+8. `login` 声明存在时，`capabilities` 必须含 `login`；含 `actions` 时必须实现 `loginAction`。
+9. 同一文件同时出现 `pm.definePlugin` 与 `module.exports` → 按 PM 处理并记 warning。
 
-> 能力清单以运行时实际导出为准：宿主安装时会反射插件对象上挂载的方法来展示能力。`capabilities` 是作者的兼容声明，必须覆盖所有已导出的方法；漏写不会让方法消失，但会让声明与实际不一致（自检命令 `npm run check` 会报错）。
+> 方法清单以运行时实际导出为准：宿主安装时反射插件对象上挂载的方法。`capabilities` 是功能分组声明，不再逐个列方法；自检命令 `npm run check` 会提示"实现了某方法但没有任何能力分组覆盖"。
 
 ## 5. ctx 上下文
 
@@ -207,7 +249,7 @@ ctx = {
 
 ## 6. 方法契约
 
-14 个标准方法，签名统一 `(ctx, params)`；`capabilities` 声明哪些，宿主就开放哪些入口。另有可选的登录方法见 6.1。
+14 个标准方法，签名统一 `(ctx, params)`；实际能调用哪些方法由运行时反射的实际导出决定，`capabilities` 只是面向用户的功能分组声明（见 4.3）。另有可选的登录方法见 6.1。
 
 | 方法 | params | 返回 |
 |---|---|---|
@@ -353,8 +395,8 @@ loginStart(method, inputs)
 
 1. 声明 `login` 时 `methods` 非空且 `id` 唯一；
 2. `type:'form'|'oauth'` 必须提供 `fields`；
-3. `capabilities` 至少包含 `loginStart` 与 `loginPoll`；任何方法声明了 `actions` 时必须实现 `loginAction`；
-4. `capabilities` 中声明的登录方法必须真实存在。
+3. `capabilities` 必须含 `login`，且实际实现 `loginStart` 与 `loginPoll`；任何登录方式声明了 `actions` 时必须实现 `loginAction`；
+4. `login` 声明涉及的登录方法必须真实存在。
 
 ### 6.2 推荐位（可选）
 
@@ -475,21 +517,23 @@ PM private 源：identity = pluginId  + ':' + sourceKey + ':' + id
 ```jsonc
 {
   "format": "pm" | "musicfree" | "lx",   // 安装探测写入，之后只读；驱动徽章与分支
-  "apiVersion": 1,
+  "apiVersion": "2.0.0",
   "minHostVersion": "0.1.16",
-  "capabilities": ["search", "getMediaSource"],
+  "permissions": ["network", "cache"],
+  "capabilities": ["search", "playback", "lyric"],
   "sources": [ /* 声明原样保存 */ ],
   "settingsSchema": [ /* 声明原样保存 */ ]
 }
 ```
 
-v1 记录的主键 `id` 直接取声明的 `id`；不做任何平台名推断。
+v1 记录的主键 `id` 由 `name` + `author` 的哈希推导（`pm.<8 位 hex>`），不再读声明的 `id`；`supportedMethods` 取安装时反射到的实际导出方法。
 
 ### 9.3 安装体验
 
 - 安装方式沿用现有三种：文件选择（`.js`/`.txt`）、网络 URL、（LX 粘贴入口保留给旧脚本）。
 - 下载沿用现有保护：15s 连接超时、30s 读取超时、5MB 上限、拒绝网页响应。
-- 解析成功后先弹预览：`format / name / version / author / capabilities / sources`，确认后落库；解析失败直接显示校验错误。
+- 解析成功后先弹预览：`format / name / version / author / 能力 / 权限 / sources`，其中能力按分组列出中文名（"搜索 · 取链播放 · 歌词"），权限列出索要的资源；确认后落库，解析失败直接显示校验错误。
+- MusicFree / LX 插件无法声明权限，预览显示「未声明（第三方格式）」，运行时按实际调用告警。
 
 ### 9.4 更新
 
@@ -557,7 +601,7 @@ await build({
 
 ```text
 packages/pomelo-plugin/
-├── package.json          # build / check / test / host；"pm": { "apiVersion": 1 }
+├── package.json          # build / check / test / host；"pm": { "apiVersion": "2.0.0" }
 ├── tsconfig.json
 ├── src/
 │   ├── index.ts          # 示例插件：搜索 + 取链 + 歌词
@@ -583,7 +627,7 @@ packages/pomelo-plugin/
   `npm run check:demo` / `check:kugou` / `check:kugou-concept` 是对应插件的快捷入口，
   `npm run check:all` 才扫描 `dist/` 全部产物。
 - 动态自检：`node scripts/check.mjs dist/kugou.js --live [--delay 800] [--auth auth.json]`，
-  按 `capabilities` 声明顺序真实调用（搜索→取链→歌词→榜单→推荐→歌单→歌手→专辑），
+  按能力分组顺序真实调用（搜索→取链→歌词→榜单→推荐→歌单→歌手→专辑），
   每次调用间隔 `--delay` 毫秒防限流。未登录时受限方法记 skip，`reportPlay` 需 `--allow-write`，
   登录方法固定跳过；失败（非 skip）会以非零退出码结束。
 - Flutter 侧 `test/plugins/pm_template_contract_test.dart`：用真实 `PomeloPluginRuntime` 加载模板 `dist/plugin.js`，断言声明解析、搜索、取链通过；模板未检出或未构建时自动跳过。
@@ -604,11 +648,13 @@ packages/pomelo-plugin/
 ## 14. 验收标准
 
 1. 模板 `dist/plugin.js` 能安装、搜索、取链，设置表单按 schema 渲染并保存。
-2. `apiVersion: 2` 被拒绝并给出可读提示；`minHostVersion` 不满足同理。
+2. `apiVersion: '3.0.0'`（major 不同）被拒绝并给出可读提示；`apiVersion: '2.1.0'`（minor 高于宿主）提示升级 App；`minHostVersion` 不满足同理。
 3. 两个声明同一 shared key 的插件，搜索结果按 identity 合并、队列去重生效。
 4. 老 MusicFree / LX 插件行为与改动前完全一致。
 5. `flutter analyze` 无告警，契约测试与全部单测通过。
 6. 插件返回 `TopListGroup[]` 时首页与榜单页按组展示；实现 `getRecommend` 的插件在首页出现推荐区块，返回扁平 `Sheet[]` 兜底为一个「为你推荐」区块，返回 `RecommendGroup[]` 时逐组展示。
+7. 未声明 `network` 却调用 `ctx.http` 时，宿主日志出现一条 warning，调用本身仍然成功（当前阶段不阻断）。
+8. 安装预览按能力分组展示中文名，权限行列出 `network` / `cache` 等资源名；MusicFree / LX 显示「未声明（第三方格式）」。
 
 ## 15. 实施顺序
 

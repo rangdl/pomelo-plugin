@@ -4,8 +4,8 @@
 //   node scripts/check.mjs dist/kugou.js        # 检查指定文件
 //   node scripts/check.mjs dist/kugou.js --live # 再按声明能力真实调用一遍
 //
-// 校验项对应 docs/plugin-format.md：声明字段、id/版本格式、更新地址、
-// 音质档位、能力声明与真实导出是否一致、登录声明是否完整。
+// 校验项对应 docs/plugin-format.md：声明字段、版本格式、更新地址、
+// 音质档位、权限声明、能力分组与真实导出是否一致、登录声明是否完整。
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -13,11 +13,30 @@ import { fileURLToPath } from 'node:url';
 import { runLive } from './live.mjs';
 
 const root = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
-const ID_RE = /^pm\.[a-z0-9]+(\.[a-z0-9-]+)*$/;
+const API_VERSION_RE = /^\d+\.\d+\.\d+$/;
 const VERSION_RE = /^\d+\.\d+\.\d+$/;
 const QUALITIES = new Set(['128k', '320k', 'flac', 'flac24bit']);
 const SEARCH_TYPES = new Set(['music', 'sheet', 'artist', 'album']);
 const LOGIN_TYPES = new Set(['qr', 'form', 'oauth']);
+// 权限：插件向宿主索要的资源。
+const PERMISSIONS = new Set(['network', 'cache', 'storage', 'auth']);
+// 能力：功能分组 → 组内方法。组内实现任意一个即可声明该能力。
+const CAPABILITY_METHODS = {
+  search: ['search'],
+  playback: ['getMediaSource'],
+  lyric: ['getLyric'],
+  trackInfo: ['getMusicInfo'],
+  comment: ['getMusicComments'],
+  toplist: ['getTopLists', 'getTopListDetail'],
+  sheet: ['getRecommendSheetTags', 'getRecommendSheetsByTag', 'getMusicSheetInfo'],
+  recommend: ['getRecommend'],
+  artist: ['getArtistWorks'],
+  album: ['getAlbumInfo'],
+  import: ['importMusicSheet', 'importMusicItem'],
+  login: ['loginStart', 'loginAction', 'loginPoll', 'loginLogout', 'loginRefresh'],
+  report: ['reportPlay'],
+};
+const KNOWN_CAPABILITIES = new Set(Object.keys(CAPABILITY_METHODS));
 // 14 个标准方法（docs/plugin-format.md §6）。
 const STANDARD_METHODS = [
   'search',
@@ -76,11 +95,16 @@ function checkFile(file) {
     return { file, errors: [`加载失败：${error.message}`], warnings, config: null };
   }
 
-  if (config.apiVersion !== 1) fail(`apiVersion 必须是 1，实际 ${config.apiVersion}`);
-  if (typeof config.id !== 'string' || !ID_RE.test(config.id)) {
-    fail(`id 格式非法：${config.id}`);
+  if (
+    typeof config.apiVersion !== 'string' ||
+    !API_VERSION_RE.test(config.apiVersion)
+  ) {
+    fail(`apiVersion 必须是三段式版本号，实际 ${config.apiVersion}`);
   }
   if (typeof config.name !== 'string' || !config.name.trim()) fail('name 不能为空');
+  if (typeof config.author !== 'string' || !config.author.trim()) {
+    fail('author 不能为空（插件身份由 name:author 推导）');
+  }
   if (typeof config.version !== 'string' || !VERSION_RE.test(config.version)) {
     fail(`version 必须是 x.y.z，实际 ${config.version}`);
   }
@@ -158,22 +182,43 @@ function checkFile(file) {
     fail(`defaultSearchType ${config.defaultSearchType} 不在 searchTypes 内`);
   }
 
-  // 能力声明与真实导出必须一致。
+  // 权限与能力声明必须与真实导出一致。
   const exported = new Set(
     Object.keys(config).filter((key) => typeof config[key] === 'function'),
   );
-  if (!Array.isArray(config.capabilities)) {
-    fail('capabilities 必须是数组');
+  if (config.permissions != null) {
+    if (!Array.isArray(config.permissions)) {
+      fail('permissions 必须是数组');
+    } else {
+      for (const permission of config.permissions) {
+        if (!PERMISSIONS.has(permission)) {
+          fail(`permissions 含未知权限 ${permission}`);
+        }
+      }
+    }
+  }
+  if (!Array.isArray(config.capabilities) || config.capabilities.length === 0) {
+    fail('capabilities 必须是非空数组');
   } else {
-    for (const method of config.capabilities) {
-      if (!KNOWN_METHODS.has(method)) fail(`capabilities 含未知方法 ${method}`);
-      else if (typeof config[method] !== 'function') fail(`声明了 ${method} 但没有实现`);
+    for (const capability of config.capabilities) {
+      const methods = CAPABILITY_METHODS[capability];
+      if (!methods) {
+        fail(`capabilities 含未知能力 ${capability}`);
+        continue;
+      }
+      if (!methods.some((method) => typeof config[method] === 'function')) {
+        fail(`能力 ${capability} 需要实现 ${methods.join(' / ')} 之一`);
+      }
     }
     for (const method of exported) {
-      if (KNOWN_METHODS.has(method) && !config.capabilities.includes(method)) {
-        fail(`实现了 ${method} 但未写进 capabilities`);
+      if (!KNOWN_METHODS.has(method)) {
+        warn(`导出了自定义方法 ${method}（宿主不会识别）`);
+        continue;
       }
-      if (!KNOWN_METHODS.has(method)) warn(`导出了自定义方法 ${method}（宿主不会识别）`);
+      const covered = config.capabilities.some((capability) =>
+        (CAPABILITY_METHODS[capability] || []).includes(method),
+      );
+      if (!covered) warn(`实现了 ${method}，但没有任何能力分组覆盖它`);
     }
   }
   for (const method of REQUIRED_METHODS) {
@@ -216,11 +261,11 @@ function checkFile(file) {
   }
 
   // 可选方法如果实现，返回状态值必须落在规范集合内（静态可查的只有声明部分）。
-  if (typeof config.getRecommend === 'function' && !config.capabilities?.includes('getRecommend')) {
-    fail('getRecommend 未写进 capabilities');
+  if (typeof config.getRecommend === 'function' && !config.capabilities?.includes('recommend')) {
+    fail('实现了 getRecommend，但 capabilities 未声明 recommend');
   }
-  if (typeof config.reportPlay === 'function' && !config.capabilities?.includes('reportPlay')) {
-    fail('reportPlay 未写进 capabilities');
+  if (typeof config.reportPlay === 'function' && !config.capabilities?.includes('report')) {
+    fail('实现了 reportPlay，但 capabilities 未声明 report');
   }
 
   return { file, errors, warnings, config };
