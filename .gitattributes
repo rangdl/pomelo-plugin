@@ -1,0 +1,30 @@
+# 统一换行符：源文件一律 LF 入库。
+#
+# 背景：本仓库与主仓一起在 Windows / macOS / Linux 上开发。若不统一，
+# 同一次改动在不同机器上会产生「整个文件都变了」的假 diff，
+# 跨机器 review 和 merge 时极难判断。
+#
+# 注意：这只影响 git 里的存储与检出行为，不改变文件内容本身。
+
+* text=auto eol=lf
+
+# Windows 批处理与 PowerShell 脚本必须是 CRLF，否则 cmd.exe 可能解析出错。
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# 二进制文件：禁止 git 做任何换行转换或文本 diff。
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.zip binary
+*.tgz binary
+*.gz binary
+
+# 锁文件：显式声明为文本，避免被自动检测误判成二进制，
+# 否则 diff 只剩「Binary files differ」，看不到依赖版本变化。
+package-lock.json text eol=lf
+*.lock text eol=lf
