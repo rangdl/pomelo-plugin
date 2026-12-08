@@ -1,16 +1,17 @@
 # Bilibili 音频插件实施方案
 
 > 目标：`pm.source.bilibili`，源 key `bili`。把 B 站视频当作单曲：搜索视频 → 取 `cid` → 取 DASH 音频流（AAC-LC）→ 可选字幕转 LRC。匿名可播 132k 左右；登录用官方扫码接口。
-
 ## 1. 结论与范围
-
 | 能力 | 是否实现 | 说明 |
 |---|---|---|
 | 搜索（music） | ✅ | `/x/web-interface/wbi/search/type?search_type=video` |
 | 取链 | ✅ | `/x/player/pagelist` 取 cid → `/x/player/wbi/playurl` 取 DASH 音频 |
 | 歌词 | ✅（字幕） | `/x/player/wbi/v2` 取字幕 JSON，转 LRC；没有字幕返回空 |
 | 扫码登录 | ✅ | `/x/passport-login/web/qrcode/generate` + `poll` |
+| 曲目详情 | ✅ | 直接复用搜索结果字段，不额外发请求 |
 | 歌单/专辑/歌手/榜单 | ❌ | B 站没有对应语义，不实现 |
+| 评论 | ❌ | 与播放主链路无关，不做 |
+| 导入（歌单/曲目） | ❌ | 依赖歌单/专辑语义，不做 |
 
 参考来源（2 套独立实现）：
 
@@ -18,7 +19,6 @@
 - Listen1 → `bilibili.js`（搜索字段、playurl）
 
 ## 2. 插件声明
-
 ```ts
 // src/bilibili/index.ts
 import type { PluginConfig } from '../types';
@@ -79,7 +79,6 @@ pm.definePlugin(plugin);
 ```
 
 ## 3. 常量、Cookie 与 WBI 签名
-
 ```ts
 // src/bilibili/api.ts（常量与工具）
 import type {
@@ -262,10 +261,18 @@ async function wbiGet<T = Record<string, any>>(
 }
 ```
 
-## 4. 接口与实现
+## 4. 字段映射
+| 宿主字段 | B 站字段 | 处理 |
+|---|---|---|
+| `Track.id` | `bvid` | |
+| `Track.title` | `title` | 去 `<em>` 标签 |
+| `Track.artists` | `author` | 单个 UP 主 |
+| `Track.duration` | `duration` | `mm:ss` / `h:mm:ss` → 秒 |
+| `Track.cover` | `pic` | `//` → `https:` |
+| `extra.bvid` | `bvid` | 取链/歌词使用 |
+| `extra.cid` | `pagelist[0].cid` | 首次取链后回填到 track.extra 不可持久，按需重取 |
 
-### 4.1 搜索
-
+## 5. 搜索
 ```http
 GET https://api.bilibili.com/x/web-interface/wbi/search/type
   ?search_type=video&keyword=<关键词>&page=<页码>&page_size=30&wts=...&w_rid=...
@@ -341,8 +348,7 @@ export async function search(
 }
 ```
 
-### 4.2 取链（两级请求）
-
+## 6. 取链
 第一步取 `cid`（一个视频可能有多 P，取第一 P）：
 
 ```http
@@ -446,8 +452,7 @@ export async function getMediaSource(
 
 > B 站 CDN 对 `Referer` 校验严格，`headers` 必须原样交给播放器；缺少 Referer 会 403。
 
-### 4.3 歌词（字幕转 LRC）
-
+## 7. 歌词
 B 站没有歌词，只有字幕。取字幕列表：
 
 ```http
@@ -508,8 +513,7 @@ export async function getLyric(
 }
 ```
 
-### 4.4 曲目详情
-
+## 8. 曲目详情
 ```ts
 export async function getMusicInfo(
   _ctx: PluginCtx,
@@ -519,7 +523,9 @@ export async function getMusicInfo(
 }
 ```
 
-## 5. 扫码登录
+## 9. 登录
+
+### 9.1 扫码流程
 
 ```text
 1. GET  https://passport.bilibili.com/x/passport-login/web/qrcode/generate
@@ -644,28 +650,27 @@ export async function loginLogout(
 }
 ```
 
-## 6. 字段映射
+### 9.2 登录失效判定
 
-| 宿主字段 | B 站字段 | 处理 |
+| 场景 | 判定 | 处理 |
 |---|---|---|
-| `Track.id` | `bvid` | |
-| `Track.title` | `title` | 去 `<em>` 标签 |
-| `Track.artists` | `author` | 单个 UP 主 |
-| `Track.duration` | `duration` | `mm:ss` / `h:mm:ss` → 秒 |
-| `Track.cover` | `pic` | `//` → `https:` |
-| `extra.bvid` | `bvid` | 取链/歌词使用 |
-| `extra.cid` | `pagelist[0].cid` | 首次取链后回填到 track.extra 不可持久，按需重取 |
+| `SESSDATA` 缺失 | 未登录 | 按匿名链路取链 |
+| `nav` 接口 `code != 0` | 已失效 | `loginRefresh` 返回 `expired`，宿主引导重新扫码 |
+| `playurl` 返回 `code=-101` | 账号未登录 | 清 `auth` 后重试匿名链路 |
+| `SESSDATA` 存在但 `DedeUserID` 缺失 | 凭证不完整 | 视为未登录，不抛错 |
 
-## 7. 音质
+B 站 Cookie 没有可靠的续期接口，`loginRefresh` 只做一次 `nav` 校验；失败即要求重扫，不做静默刷新。
 
-| 宿主 quality | 实际 |
-|---|---|
-| `128k` | DASH `mp4a.40.2`，按 bandwidth 取最高（通常 132k 左右） |
+## 10. 音质映射
 
-B 站音频没有 320k/flac 档位，声明更高只会拿到同样的 AAC。`mp4a.40.5`（HE-AAC）跳过。
+| 宿主 quality | 实际请求 | 声明音质 |
+|---|---|---|
+| `128k` | DASH `fnval=16`，筛 `mp4a.40.2` 后按 `bandwidth` 取最高 | `128k` |
+| `320k` / `flac` / `flac24bit` | 同上（`playurl` 没有档位参数） | `128k` |
 
-## 8. 错误与降级
+B 站音频没有 320k/flac 档位，声明更高只会拿到同样的 AAC，因此 `sources.qualities` 只写 `['128k']`。`mp4a.40.5`（HE-AAC）PM 播放器不保证支持，直接跳过。
 
+## 11. 错误与降级
 | 场景 | 处理 |
 |---|---|
 | WBI 密钥获取失败 | `UPSTREAM_ERROR`，清缓存后下次重试 |
@@ -675,16 +680,14 @@ B 站音频没有 320k/flac 档位，声明更高只会拿到同样的 AAC。`mp
 | 无字幕 | `getLyric` 返回 `''` |
 | 登录 `code=-101` | 清 `auth`，引导重新扫码 |
 
-## 9. 首轮联调断言
-
+## 12. 首轮联调断言
 1. 搜索“音乐”返回 `data.result`，首条 `type === 'video'`、`bvid` 以 `BV` 开头。
 2. 取首条 `bvid`，`pagelist` 返回 `data[0].cid > 0`。
 3. `playurl` 返回 `dash.audio`，筛选后的 `codecs` 全部是 `mp4a.40.2`；对 URL 发 `HEAD` 带 `Referer: https://www.bilibili.com/` 返回 `200/206`。
 4. 去掉 `Referer` 再请求同一 URL，应 403——确认 headers 必须透传。
 5. `loginStart('qr')` 返回 `url` 文本；扫码后 `poll` 状态从 86101 → 86090 → 0，`credentials.SESSDATA` 非空。
 
-## 10. 风险
-
+## 13. 风险
 - WBI 的 `img_key/sub_key` 会轮换，缓存 6 小时并在失败时清缓存重试一次即可。
 - 搜索接口对匿名有风控，`buvid3` 必须带；`/x/frontend/finger/spi` 失败时仍可尝试无 Cookie 请求。
 - 部分视频（番剧/付费）`playurl` 会返回 `code=-404`，属于版权限制，返回 `null`。

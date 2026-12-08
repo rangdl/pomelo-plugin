@@ -1,14 +1,13 @@
 # 千千音乐（91q）插件实施方案
 
 > 目标：`pm.source.qianqian`，源 key `qqqm`，只做单曲搜索与取链。无登录、无写操作，是最容易先落地的一个平台。
-
 ## 1. 结论与范围
-
 | 能力 | 是否实现 | 说明 |
 |---|---|---|
 | 搜索（music） | ✅ | `GET /v1/search`，MD5 排序签名 |
 | 取链 | ✅ | `GET /v1/song/tracklink`，按 320 → 128 → 64 降档 |
 | 歌词 | ✅（有条件） | 搜索结果自带 `lyric` LRC 地址，直接下载 |
+| 曲目详情 | ✅ | 复用搜索结果字段，不额外发请求 |
 | 歌单/专辑/歌手/榜单/推荐/评论 | ❌ | 没有可靠的匿名端点，不实现，不编造 |
 | 登录 | ❌ | 匿名即可完成上述能力 |
 
@@ -19,7 +18,6 @@
 - Listen1 的 `qianqian.js` 只有 14 字节空桩，不作为来源。
 
 ## 2. 插件声明
-
 ```ts
 // src/qianqian/index.ts
 import type { PluginConfig } from '../types';
@@ -59,7 +57,6 @@ pm.definePlugin(plugin);
 ```
 
 ## 3. 常量与签名
-
 ```ts
 // src/qianqian/crypto.ts
 const APP_ID = '16073360';
@@ -90,10 +87,18 @@ sorted = "appid=...&pageNo=...&pageSize=...&timestamp=...&type=1&word=..."
 sign   = md5(sorted + "0b50b02fd0d73a9c4c8c3a781c30845f")
 ```
 
-## 4. 接口清单
+## 4. 字段映射
+| 宿主字段 | 千千字段 | 处理 |
+|---|---|---|
+| `Track.id` | `TSID` | `String()` |
+| `Track.title` | `title` | |
+| `Track.artists` | `artist[].name` | 过滤空值 |
+| `Track.album` | `albumTitle` | |
+| `Track.duration` | `duration` / `interval` | 秒；缺失置 `undefined` |
+| `Track.cover` | `pic` | `http → https` |
+| `Track.extra.lyricUrl` | `lyric` | `http → https` |
 
-### 4.1 搜索
-
+## 5. 搜索
 ```http
 GET https://music.91q.com/v1/search
 ```
@@ -139,8 +144,7 @@ Accept: application/json, text/javascript, */*; q=0.01
 
 > `duration` 在部分响应里缺失，缺失时置 0；`pic`、`lyric` 常是 `http://`，统一升 `https://`。
 
-### 4.2 取链
-
+## 6. 取链
 ```http
 GET https://music.91q.com/v1/song/tracklink
 ```
@@ -165,12 +169,68 @@ GET https://music.91q.com/v1/song/tracklink
 
 取链规则：`data.path || data.trail_audio_info.path`。两者都空表示 VIP/无版权，返回 `null`，交给宿主兜底，不抛错。
 
-### 4.3 歌词
+## 7. 歌词
 
 搜索结果里的 `lyric` 就是一个 LRC 文本地址，直接 `GET` 文本即可，无需签名。若某条结果没有 `lyric`，`getLyric` 返回空字符串。
 
-## 5. 完整实现
+## 8. 曲目详情
+`getMusicInfo` 不额外发请求：搜索响应已带齐标题、歌手、专辑、封面、时长，直接原样返回 `track`。
 
+```ts
+export async function getMusicInfo(
+  _ctx: PluginCtx,
+  params: { track: Track },
+): Promise<Track> {
+  // 搜索响应已经带齐展示字段；这里不额外发请求，避免无意义的二次查询
+  return params.track;
+}
+```
+
+## 9. 其他能力
+
+| 能力 | 结论 | 依据 |
+|---|---|---|
+| 歌单详情 / 歌单搜索 | ❌ 不做 | 没有可靠的匿名端点；`/v1/songlist` 系列需要登录态，且两套参考实现都没有可用调用 |
+| 专辑详情 | ❌ 不做 | 搜索响应只给 `albumTitle`，没有 `albumId` 与专辑曲目端点 |
+| 歌手详情 / 歌手作品 | ❌ 不做 | 搜索只返回 `artist[].name`，无 `artistId` 字段 |
+| 榜单 / 首页推荐 | ❌ 不做 | 匿名无稳定数据，两套参考实现均未覆盖 |
+| 评论 | ❌ 不做 | 无匿名端点 |
+| 登录 | ❌ 不做 | 匿名即可完成搜索/取链/歌词；没有必须登录才能用的能力 |
+| 导入（歌单/曲目） | ❌ 不做 | 依赖歌单详情，随歌单一起不做 |
+
+> 千千的定位是“最简可用平台”，只保留搜索 → 取链 → 歌词 → 详情四条链路。其余能力不做，也不编造接口。
+
+## 10. 音质映射
+
+| 宿主 quality | `rate` 尝试顺序 | 实际声明 |
+|---|---|---|
+| `320k` | `320 → 128 → 64` | 按命中的档位声明 `320k` / `128k` |
+| `128k` | `128 → 64` | 按命中的档位声明 `128k`，`64` 不声明 |
+
+`rate` 只是“请求档位”，服务端不保证返回对应码率；实现里按**实际命中的 rate** 声明 quality，命中 `64` 时 `quality` 为 `undefined`，交给宿主按 URL 自行判断。
+
+## 11. 错误与降级
+| 场景 | 处理 |
+|---|---|
+| 搜索无 `data.typeTrack` | `UPSTREAM_ERROR`，`retryable: true` |
+| 取链 `path` 为空 | 返回 `null`，不抛错（VIP/无版权） |
+| 歌词 404/空 | 返回 `''` |
+| 签名错（`ret` 非 0） | 检查 `timestamp` 是否为秒、是否把 `sign` 也参与排序 |
+
+> 千千的业务码在响应顶层 `ret` / `code`，正常一般为 `0` 或 `200`。当前实现以 `data.typeTrack` 是否存在作为成功判据，避免不同版本业务码差异；如果联调发现 `ret` 明确报签名错误，再加显式判断。
+
+## 12. 首轮联调断言
+1. `search({query:'周杰伦', page:1, type:'music'})` 返回 `items.length > 0`，首条 `id` 非空、`artists` 非空。
+2. 取首条 `id` 调 `getMediaSource({track, quality:'320k'})`，返回 `url` 以 `http` 开头；用 `HEAD` 请求该 URL，状态为 `200/206`。
+3. 取 `track.extra.lyricUrl` 请求，正文以 `[` 开头（LRC）。
+4. 把 `timestamp` 改成毫秒再请求，应失败——用于确认签名必须用秒。
+
+## 13. 风险
+- 91q 对匿名请求有频率限制；`search` 建议在插件内用 `ctx.cache` 做 60 秒缓存（可选，不影响正确性）。
+- `rate=320` 并不保证返回 320k 文件，返回什么就声明什么；不要伪造 `quality`。
+- 该平台没有可靠的歌单/榜单匿名端点，宿主详情页会显示空，这是预期行为。
+
+## 14. 完整实现（附录）
 ```ts
 // src/qianqian/api.ts
 import type {
@@ -325,38 +385,3 @@ export async function getMusicInfo(
 }
 ```
 
-## 6. 字段映射表
-
-| 宿主字段 | 千千字段 | 处理 |
-|---|---|---|
-| `Track.id` | `TSID` | `String()` |
-| `Track.title` | `title` | |
-| `Track.artists` | `artist[].name` | 过滤空值 |
-| `Track.album` | `albumTitle` | |
-| `Track.duration` | `duration` / `interval` | 秒；缺失置 `undefined` |
-| `Track.cover` | `pic` | `http → https` |
-| `Track.extra.lyricUrl` | `lyric` | `http → https` |
-
-## 7. 错误与降级
-
-| 场景 | 处理 |
-|---|---|
-| 搜索无 `data.typeTrack` | `UPSTREAM_ERROR`，`retryable: true` |
-| 取链 `path` 为空 | 返回 `null`，不抛错（VIP/无版权） |
-| 歌词 404/空 | 返回 `''` |
-| 签名错（`ret` 非 0） | 检查 `timestamp` 是否为秒、是否把 `sign` 也参与排序 |
-
-> 千千的业务码在响应顶层 `ret` / `code`，正常一般为 `0` 或 `200`。当前实现以 `data.typeTrack` 是否存在作为成功判据，避免不同版本业务码差异；如果联调发现 `ret` 明确报签名错误，再加显式判断。
-
-## 8. 首轮联调断言（上线前跑一次）
-
-1. `search({query:'周杰伦', page:1, type:'music'})` 返回 `items.length > 0`，首条 `id` 非空、`artists` 非空。
-2. 取首条 `id` 调 `getMediaSource({track, quality:'320k'})`，返回 `url` 以 `http` 开头；用 `HEAD` 请求该 URL，状态为 `200/206`。
-3. 取 `track.extra.lyricUrl` 请求，正文以 `[` 开头（LRC）。
-4. 把 `timestamp` 改成毫秒再请求，应失败——用于确认签名必须用秒。
-
-## 9. 风险
-
-- 91q 对匿名请求有频率限制；`search` 建议在插件内用 `ctx.cache` 做 60 秒缓存（可选，不影响正确性）。
-- `rate=320` 并不保证返回 320k 文件，返回什么就声明什么；不要伪造 `quality`。
-- 该平台没有可靠的歌单/榜单匿名端点，宿主详情页会显示空，这是预期行为。

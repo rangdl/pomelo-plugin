@@ -1,9 +1,7 @@
 # 汽水音乐（Qishui）插件实施方案（部分能力）
 
 > 目标：`pm.source.qishui`，源 key `qs`。**只做匿名可用的搜索、取链、歌词、详情**；完整歌单/专辑/榜单/每日推荐依赖签名接口，本期不做，也不要用假接口凑。
-
 ## 1. 结论与范围
-
 | 能力 | 是否实现 | 依据 |
 |---|---|---|
 | 搜索（music） | ✅ | `api.qishui.com/luna/search/track`，2026-08 实测匿名可用 |
@@ -11,6 +9,7 @@
 | 歌词 | ✅ | 分享页 `audioWithLyricsOption.lyrics.sentences` 转 LRC |
 | 曲目详情 | ✅ | 分享页同时返回歌名/歌手/封面/时长 |
 | 歌单/专辑/榜单/推荐 | ❌ | 需要签名或登录态，匿名 `track_v2` 返回 200 空 body |
+| 评论 | ❌ | 无匿名端点 |
 | 登录 | ❌ | 没有可用的扫码/表单链路；不声明 login |
 
 参考来源（3 套独立实现）：
@@ -22,7 +21,6 @@
 > 重要修正：早期文档写"汽水完全阻塞"是错的。搜索与分享页直链都免登录可用；阻塞的只是"完整目录"类接口。
 
 ## 2. 插件声明
-
 ```ts
 // src/qishui/index.ts
 import type { PluginConfig } from '../types';
@@ -57,7 +55,6 @@ pm.definePlugin(plugin);
 ```
 
 ## 3. 常量与工具
-
 ```ts
 // src/qishui/api.ts
 import type { MediaSource, Page, PluginCtx, Track } from '../types';
@@ -107,8 +104,18 @@ function safeDecode(value: string): string {
 }
 ```
 
-## 4. 搜索
+## 4. 字段映射
+| 宿主字段 | 汽水字段 | 处理 |
+|---|---|---|
+| `Track.id` | `track.id` | 裸 id |
+| `Track.title` | `track.name` | |
+| `Track.artists` | `track.artists[].name` | |
+| `Track.album` | `track.album.name` | |
+| `Track.duration` | `track.duration` | 毫秒 → 秒 |
+| `Track.cover` | `track.album.url_cover` | `urls[0] + uri`，补 `~c5_375x375.jpg` |
+| 歌词 | `lyrics.sentences` | `words[].text` 拼接，`[mm:ss.xxx]` |
 
+## 5. 搜索
 ```http
 GET https://api.qishui.com/luna/search/track
   ?q=<关键词>&cursor=<(page-1)*20>&search_method=input
@@ -178,8 +185,7 @@ export async function search(
 }
 ```
 
-## 5. 取链 + 歌词 + 详情（分享页一次拿全）
-
+## 6. 取链
 ```http
 GET https://music.douyin.com/qishui/share/track?track_id=<id>
 ```
@@ -230,6 +236,32 @@ type SodaPage = {
   durationMs: number;
 };
 
+export async function getMediaSource(
+  ctx: PluginCtx,
+  params: { track: Track; quality: string },
+): Promise<MediaSource | null> {
+  const id = String(params.track.id || params.track.extra?.trackId || '');
+  if (!id) return null;
+
+  const page = await fetchSharePage(ctx, id);
+  if (!page?.audioUrl) return null;
+
+  return {
+    url: page.audioUrl,
+    quality: '128k',
+    headers: {
+      'User-Agent': UA,
+      Referer: 'https://music.douyin.com/',
+    },
+  };
+}
+
+分享页解析函数 `fetchSharePage` 见 §7；`getMediaSource` 只从解析结果里取 `audioUrl`，不做任何档位请求。
+```
+
+## 7. 歌词与详情
+
+```ts
 function sentencesToLrc(sentences: any[]): string {
   if (!Array.isArray(sentences)) return '';
   return sentences
@@ -288,26 +320,6 @@ async function fetchSharePage(ctx: PluginCtx, trackId: string): Promise<SodaPage
   };
 }
 
-export async function getMediaSource(
-  ctx: PluginCtx,
-  params: { track: Track; quality: string },
-): Promise<MediaSource | null> {
-  const id = String(params.track.id || params.track.extra?.trackId || '');
-  if (!id) return null;
-
-  const page = await fetchSharePage(ctx, id);
-  if (!page?.audioUrl) return null;
-
-  return {
-    url: page.audioUrl,
-    quality: '128k',
-    headers: {
-      'User-Agent': UA,
-      Referer: 'https://music.douyin.com/',
-    },
-  };
-}
-
 export async function getLyric(
   ctx: PluginCtx,
   params: { track: Track },
@@ -330,20 +342,32 @@ export async function getMusicInfo(
 
 > 可以给 `fetchSharePage` 加 `ctx.cache`（键 `share:<id>`，TTL 10 分钟），同一首歌的取链与歌词会连续调用两次，缓存能省一次 HTML 请求。是否加缓存不影响正确性。
 
-## 6. 字段映射
+取链（§6）与歌词、详情共用同一个分享页；`fetchSharePage` 每首歌只抓一次 HTML。
 
-| 宿主字段 | 汽水字段 | 处理 |
+## 8. 其他能力
+
+| 能力 | 结论 | 依据 |
 |---|---|---|
-| `Track.id` | `track.id` | 裸 id |
-| `Track.title` | `track.name` | |
-| `Track.artists` | `track.artists[].name` | |
-| `Track.album` | `track.album.name` | |
-| `Track.duration` | `track.duration` | 毫秒 → 秒 |
-| `Track.cover` | `track.album.url_cover` | `urls[0] + uri`，补 `~c5_375x375.jpg` |
-| 歌词 | `lyrics.sentences` | `words[].text` 拼接，`[mm:ss.xxx]` |
+| 歌单详情 | ❌ 不做 | 需要签名接口，匿名 `track_v2` 返回 200 空 body |
+| 专辑详情 | ❌ 不做 | 同上，签名接口 |
+| 歌手详情 / 歌手作品 | ❌ 不做 | 搜索响应只带 `artists[].name`，无稳定 id |
+| 榜单 / 首页推荐 | ❌ 不做 | 依赖签名或登录态 |
+| 评论 | ❌ 不做 | 无匿名端点 |
+| 登录 | ❌ 不做 | 没有可用的扫码/表单链路，插件不声明 `login` |
+| 导入（歌单/曲目） | ❌ 不做 | 依赖歌单/专辑详情 |
 
-## 7. 错误与降级
+> 汽水本期的范围是“匿名可用的搜索 + 分享页取链/歌词/详情”。分享页这条链路是 2026-08 实测可用的，不依赖签名；完整目录类接口一律不做，也不要用假接口凑。
 
+## 9. 音质映射
+
+| 宿主 quality | 实际来源 | 声明音质 |
+|---|---|---|
+| `128k` | 分享页 `audioWithLyricsOption.url` | `128k` |
+| `320k` / `flac` / `flac24bit` | 同上（分享页不暴露码率，也没有档位参数） | `128k` |
+
+`qualities` 只声明 `['128k']`。分享页返回的音频没有码率元数据，声明更高档位属于伪造；宿主降档逻辑也不会因此多请求一次。
+
+## 10. 错误与降级
 | 场景 | 处理 |
 |---|---|
 | 搜索无 `result_groups` | `UPSTREAM_ERROR` |
@@ -352,16 +376,14 @@ export async function getMusicInfo(
 | `decodeURIComponent` 抛错 | `safeDecode` 原样返回 |
 | 歌词 `sentences` 为空 | 返回 `''` |
 
-## 8. 首轮联调断言
-
+## 11. 首轮联调断言
 1. 搜索“周杰伦”返回 `result_groups[0].data`，首条 `entity.track.id` 非空、`duration` 为毫秒。
 2. 对首条 id 请求分享页，HTML 里能匹配到 `_ROUTER_DATA`，`audioWithLyricsOption.url` 解码后以 `http` 开头。
 3. 对该音频 URL 发 `HEAD`，返回 `200/206`。
 4. 同一 id 调 `getLyric`，返回以 `[` 开头的 LRC。
 5. 把 id 改成 `qs:<id>`，分享页应返回软错误（空 url）——确认必须剥前缀。
 
-## 9. 风险与边界
-
+## 12. 风险与边界
 - 汽水的分享页结构会变（`_ROUTER_DATA` 字段名、`sentences` 结构）；解析失败就返回 `null`，不要让整个搜索链挂掉。
 - 分享页可能对非大陆 IP/高频请求返回空壳；这是平台侧限制。
 - 不要把 `track_v2` 当主路径：匿名实测 200 空 body，只有登录态 Cookie 才有内容。

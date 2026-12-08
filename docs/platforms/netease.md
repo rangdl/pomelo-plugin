@@ -11,8 +11,9 @@
 | 歌词 | ✅ | `music.163.com/api/song/lyric`（明文 GET） |
 | 歌单详情 | ✅ | `api/playlist/detail` + `api/song/detail` |
 | 专辑详情 | ✅ | `api/v1/album/{id}` |
-| 榜单 | ✅ | 用歌单 id（热歌榜 3778678 / 新歌榜 3779629） |
-| 首页推荐 | ✅ | `api/personalized/playlist` |
+| 榜单 | ✅ | `api/toplist` 动态取（实测 65 个），失败回落内置种子 |
+| 首页推荐 | ✅ | `api/personalized/playlist` + `api/playlist/list` 两组 |
+| 歌单分类 / 按标签取歌单 | ✅ | `api/playlist/catalogue` + `api/playlist/list?cat=` |
 | 扫码登录 | ✅ | eapi `login/qrcode/unikey` + `client/login` |
 | 评论 | ❌（v1） | 需要额外加密/风控，收益低，先不做 |
 
@@ -22,66 +23,63 @@
 - MyGo Music → `netease.js`（eapi、扫码、`MUSIC_U`、风控码）
 - Coda → `NeteaseAPI.swift` / `NeteaseCrypto.swift` / `NeteaseClient.swift`
 - Listen1 → `netease.js`
+- LX-Y-Music-IOS → `src/utils/musicSdk/wy/`（`leaderboard.js` 的 40+ 榜单 id、`songList.js` 的分类与歌单详情路由）
 
 > 为什么不用 weapi：weapi 的 `encSecKey` 需要**无填充 RSA**，而 PM 的 `ctx.crypto.rsaEncrypt` 是 PKCS#1 填充，算不出正确结果。eapi 只需要 AES-ECB + MD5，且 MyGo 已验证可用。
 
 ## 2. 插件声明
 
+> 下面是实际落地的声明（`apiVersion: '2.0.0'`）。注意：v2 规范把**权限**（`permissions`）与**能力**（`capabilities`，功能分组）拆开，且不再写 `id`——插件身份由 `name` + `author` 推导。早先文档里的 `apiVersion: 1` 与「capabilities 写成方法名列表」都已被淘汰。
+
 ```ts
 // src/netease/index.ts
-import type { PluginConfig } from '../types';
-import {
-  search,
-  getMediaSource,
-  getLyric,
-  getMusicInfo,
-  getMusicSheetInfo,
-  getAlbumInfo,
-  getTopLists,
-  getTopListDetail,
-  getRecommend,
-  loginStart,
-  loginPoll,
-  loginRefresh,
-  loginLogout,
-} from './api';
-
-const plugin: PluginConfig = {
-  id: 'pm.source.netease',
+{
   name: '网易云音乐',
   version: '1.0.0',
-  apiVersion: 1,
+  apiVersion: '2.0.0',
   author: 'pomelo',
-  description: '网易云音乐搜索、播放、歌词、歌单与扫码登录',
-  capabilities: [
-    'search',
-    'getMediaSource',
-    'getLyric',
-    'getMusicInfo',
-    'getMusicSheetInfo',
-    'getAlbumInfo',
-    'getTopLists',
-    'getTopListDetail',
-    'getRecommend',
-    'loginStart',
-    'loginPoll',
-    'loginRefresh',
-    'loginLogout',
-  ],
-  searchTypes: ['music', 'artist', 'sheet'],
-  defaultSearchType: 'music',
+  description: '网易云音乐音源：搜索、取链、歌词、歌单、专辑、榜单、推荐与扫码登录',
+  update: {
+    url: 'https://raw.githubusercontent.com/rangdl/pomelo-plugin/refs/heads/main/dist/netease.js',
+    log: 'v1.0.0：首个版本。明文接口负责搜索/歌词/歌单/专辑/榜单/推荐，取链与扫码登录走 eapi。',
+  },
   sources: [
     {
-      key: 'ne',
+      // 用户指定：sourceKey 用 wy
+      key: 'wy',
       name: '网易云音乐',
-      qualities: ['flac24bit', 'flac', '320k', '128k'],
+      qualities: ['128k', '320k', 'flac', 'flac24bit'],
       idSpace: 'shared',
     },
   ],
+  searchTypes: ['music', 'artist', 'album', 'sheet'],
+  defaultSearchType: 'music',
   login: {
-    description: '使用网易云音乐 App 扫码登录，可播放会员/无损曲目',
-    methods: [{ id: 'qr', type: 'qr', label: 'App 扫码登录', pollIntervalMs: 1500 }],
+    description: '使用网易云音乐 App 扫码登录，可播放会员与无损曲目',
+    methods: [
+      {
+        id: 'qr',
+        type: 'qr',
+        label: 'App 扫码登录',
+        description: '打开网易云音乐 App「扫一扫」',
+        pollIntervalMs: 1500,
+      },
+    ],
   },
+  // 权限：向宿主索要的资源。
+  permissions: ['network', 'cache', 'auth'],
+  // 能力：向宿主提供的功能分组。
+  capabilities: [
+    'search',
+    'playback',
+    'lyric',
+    'trackInfo',
+    'toplist',
+    'sheet',
+    'recommend',
+    'album',
+    'login',
+  ],
   search,
   getMediaSource,
   getLyric,
@@ -91,13 +89,14 @@ const plugin: PluginConfig = {
   getTopLists,
   getTopListDetail,
   getRecommend,
+  getRecommendSheetTags,
+  getRecommendSheetsByTag,
   loginStart,
   loginPoll,
   loginRefresh,
   loginLogout,
-};
 
-pm.definePlugin(plugin);
+pm.definePlugin(...);
 ```
 
 ## 3. 常量、eapi 加密与明文请求
@@ -487,9 +486,12 @@ function ASSERT_OPTIONAL(_body: Record<string, any>): void {}
 GET https://music.163.com/api/playlist/detail?id=<playlistId>
 ```
 
-响应 `result.playlist`：`name`、`coverImgUrl`、`trackCount`、`trackIds[{id}]`、可能带 `tracks`（通常不完整）。
+响应有两种结构，都要兼容：
 
-分页策略：按 `trackIds` 切片（每页 100），再批量查 `api/song/detail?ids=[...]` 补全曲目。
+- **实测当前返回**：歌单字段直接挂在 `result` 下（`result.id` / `result.name` / `result.tracks`），`tracks` 是**完整对象**，没有 `trackIds`；
+- **旧结构**：`result.playlist`，通常只给 `trackIds[{id}]`，`tracks` 不完整。
+
+分页策略：有 `trackIds` 时按 100 条切片，再批量查 `api/song/detail?ids=[...]` 补全；没有 `trackIds` 但 `tracks` 已带标题时直接映射，避免白跑一次请求。
 
 ```http
 GET https://music.163.com/api/song/detail?ids=[1,2,3]
@@ -553,27 +555,45 @@ export async function getAlbumInfo(
 
 ### 8.3 榜单
 
-榜单本质是官方歌单：
+榜单本质是官方歌单，id 就是歌单 id。**首选动态获取**（实测返回 65 个，含封面与更新频率）：
 
-```ts
-const TOPLISTS: TopList[] = [
-  { id: '3778678', title: '热歌榜' },
-  { id: '3779629', title: '新歌榜' },
-];
+```http
+GET https://music.163.com/api/toplist
 ```
 
+`list[]` 的 `id` / `name` / `coverImgUrl` / `updateFrequency` 直接映射成 `TopList`。接口失败时回落到内置种子，保证榜单页永远有内容：
+
 ```ts
-export async function getTopLists(
-  _ctx: PluginCtx,
-  _params: Record<string, never>,
-): Promise<TopList[]> {
-  return TOPLISTS;
+const SEED_TOPLISTS: TopList[] = [
+  { id: '3778678', title: '热歌榜' },
+  { id: '3779629', title: '新歌榜' },
+  { id: '19723756', title: '飙升榜' },
+  { id: '2884035', title: '原创榜' },
+  // …其余常用榜单
+];
+
+export async function getTopLists(ctx: PluginCtx): Promise<TopList[]> {
+  try {
+    const body = await plainGet<Record<string, any>>(ctx, '/api/toplist');
+    const items = (body?.list || [])
+      .filter((raw: any) => raw?.id != null && raw?.name)
+      .map((raw: any) => ({
+        id: String(raw.id),
+        title: String(raw.name),
+        cover: https(raw.coverImgUrl) || undefined,
+        description: raw.updateFrequency ? `更新：${raw.updateFrequency}` : undefined,
+      }));
+    return items.length ? items : SEED_TOPLISTS;
+  } catch {
+    return SEED_TOPLISTS;
+  }
 }
 
 export async function getTopListDetail(
   ctx: PluginCtx,
   params: { topList: TopList; page: number },
 ): Promise<Page<Track>> {
+  // 榜单即官方歌单，详情直接复用歌单实现
   return getMusicSheetInfo(ctx, {
     sheet: { id: params.topList.id, title: params.topList.title },
     page: params.page,
@@ -581,33 +601,96 @@ export async function getTopListDetail(
 }
 ```
 
-### 8.4 首页推荐
+### 8.4 首页推荐与歌单推荐
+
+推荐位返回两组，任一组失败只丢弃该组，不影响另一组：
 
 ```http
-GET https://music.163.com/api/personalized/playlist?limit=12
+GET https://music.163.com/api/personalized/playlist?limit=12          # 个性化推荐（未登录可用）
+GET https://music.163.com/api/playlist/list?cat=全部&order=hot&limit=12&offset=0   # 热门歌单
 ```
 
 ```ts
-export async function getRecommend(
+export async function getRecommend(ctx: PluginCtx): Promise<RecommendGroup[]> {
+  const groups: RecommendGroup[] = [];
+  try {
+    const body = await plainGet<Record<string, any>>(ctx, '/api/personalized/playlist', { limit: 12 });
+    const items = sheetsOf(body?.result);
+    if (items.length) groups.push({ title: '推荐歌单', items });
+  } catch (error) {
+    ctx.log.warn('网易云推荐歌单获取失败', String(error));
+  }
+  try {
+    const body = await plainGet<Record<string, any>>(ctx, '/api/playlist/list', {
+      cat: '全部', order: 'hot', limit: 12, offset: 0,
+    });
+    const items = sheetsOf(body?.playlists);
+    if (items.length) groups.push({ title: '热门歌单', items });
+  } catch (error) {
+    ctx.log.warn('网易云热门歌单获取失败', String(error));
+  }
+  return groups;
+}
+```
+
+`sheetsOf` 统一把两种响应映射成 `Sheet`：`id` / `name` / `picUrl|coverImgUrl` / `creator.nickname` / `trackCount` / `copywriter|description`。
+
+### 8.5 歌单分类（标签）
+
+```http
+GET https://music.163.com/api/playlist/catalogue
+```
+
+响应 `{ categories: { "0": "语种", "1": "风格", … }, sub: [ { name, category, hot } ] }`。实测 70 个分类、5 个分组。
+
+```ts
+export async function getRecommendSheetTags(
   ctx: PluginCtx,
-  _params: Record<string, never>,
-): Promise<RecommendGroup[]> {
-  const body = await plainGet<Record<string, any>>(ctx, '/api/personalized/playlist', {
-    limit: 12,
+): Promise<{ pinned: Tag[]; groups: { title: string; tags: Tag[] }[] }> {
+  const body = await plainGet<Record<string, any>>(ctx, '/api/playlist/catalogue');
+  const categories = body?.categories || {};
+  const subs: any[] = Array.isArray(body?.sub) ? body.sub : [];
+
+  // hot 的置顶，最多 6 个
+  const pinned = subs
+    .filter((item) => item?.hot && item?.name)
+    .slice(0, 6)
+    .map((item) => ({ id: String(item.name), title: String(item.name) }));
+
+  const buckets = new Map<string, Tag[]>();
+  for (const item of subs) {
+    if (!item?.name) continue;
+    const categoryName = String(categories[String(item.category)] || '其他');
+    const list = buckets.get(categoryName) || [];
+    list.push({ id: String(item.name), title: String(item.name) });
+    buckets.set(categoryName, list);
+  }
+  return {
+    pinned,
+    groups: Array.from(buckets.entries()).map(([title, tags]) => ({ title, tags })),
+  };
+}
+```
+
+标签的 `id` 与 `title` 都是**分类名本身**（如「流行」），因为 `/api/playlist/list` 的 `cat` 参数收的是中文名，不是数字 id。
+
+按标签取歌单：
+
+```ts
+export async function getRecommendSheetsByTag(
+  ctx: PluginCtx,
+  params: { tag: Tag; page: number },
+): Promise<Page<Sheet>> {
+  const page = Math.max(1, Math.floor(params.page || 1));
+  const body = await plainGet<Record<string, any>>(ctx, '/api/playlist/list', {
+    cat: params.tag?.title || params.tag?.id || '全部',
+    order: 'hot',
+    limit: PAGE_SIZE,
+    offset: (page - 1) * PAGE_SIZE,
   });
-  const list = Array.isArray(body?.result) ? body.result : [];
-  return [
-    {
-      title: '推荐歌单',
-      items: list.map((raw: any) => ({
-        id: String(raw.id),
-        title: String(raw.name || ''),
-        cover: https(raw.picUrl) || undefined,
-        trackCount: raw.trackCount,
-        description: raw.copywriter || raw.description,
-      })),
-    },
-  ];
+  const items = sheetsOf(body?.playlists);
+  // 接口不返回总数，按「满页即可能还有下一页」判断
+  return { items, hasMore: items.length >= PAGE_SIZE };
 }
 ```
 
@@ -780,6 +863,9 @@ export async function loginLogout(
 | eapi `code == 301/302/401` | 抛 `AUTH_EXPIRED` |
 | 取链 `url` 为空 | 降档；全空返回 `null` |
 | 歌单 `tracks` 不完整 | 用 `trackIds` + `song/detail` 补全 |
+| 歌单响应无 `result.playlist` | 字段直接挂在 `result` 下，两处都兼容 |
+| `/api/toplist` 失败 | 回落内置种子榜单，不抛错 |
+| 推荐位某一组失败 | 只丢弃该组，另一组照常返回 |
 | 歌词为空 | 返回 `{ lyric: '' }`，不抛错 |
 
 ## 12. 首轮联调断言
@@ -790,6 +876,10 @@ export async function loginLogout(
 4. `getMusicSheetInfo` 对热歌榜 `3778678` 第 1 页返回 100 条，第 2 页内容不同。
 5. `loginStart('qr')` 的 `url` 能被网易云 App 识别；`loginPoll` 依次 801 → 802 → 803，`credentials.MUSIC_U` 非空。
 6. 把 `MUSIC_U` 删掉再调 `loginRefresh`，返回 `expired`。
+7. `getTopLists()` 返回 60+ 个榜单（`/api/toplist` 当前 65 个），首条有 `cover`。
+8. `getRecommend()` 返回 2 组，合计 24 个歌单。
+9. `getRecommendSheetTags()` 返回 5 个分组（语种/风格/场景/情感/主题），`getRecommendSheetsByTag('流行', 1)` 返回 30 个歌单。
+10. 歌单详情：`getMusicSheetInfo` 对单个歌单 id 能直接拿到 `tracks`，**不再**触发 `song/detail` 二次请求。
 
 ## 13. 风险
 
@@ -797,3 +887,5 @@ export async function loginLogout(
 - eapi 的 Cookie 头里塞了整个 header（网易桌面端协议），少字段可能触发 `-460`；不要"优化"掉。
 - `deviceId` 必须持久化；每次换设备号会增加风控概率。
 - `hires` 只有部分账号/曲目可用，失败降档即可，不要把它当作必得档位。
+- `/api/toplist` 与 `/api/playlist/catalogue` 都是**明文**接口，返回的榜单/分类数量会随运营变化，不要写死数量；代码里只做「有就用、没有回落」。
+- `/api/playlist/list` 不返回总数，`hasMore` 只能用「满页」近似判断，翻到最后一页会多一次空请求。

@@ -1,16 +1,18 @@
 # 波点音乐（Bodian）插件实施方案
 
 > 目标：`pm.source.bodian`，源 key `bd`。目录接口匿名可用；取链必须带 `sign`（`kuwotest` 前缀的 MD5），扫码登录后可解锁完整音质与会员曲目。
-
 ## 1. 结论与范围
-
 | 能力 | 是否实现 | 端点 |
 |---|---|---|
 | 搜索（music） | ✅ | `/api/search/music/list` |
 | 取链 | ✅ | `/api/play/music/v2/checkRight` + `/api/play/music/v2/audioUrl` |
 | 歌词 | ✅ | 复用酷我 `m.kuwo.cn/newh5/singles/songinfoandlrc`（波点 id 即酷我 rid） |
 | 扫码登录 | ✅ | `ucenter/login/qrCode` → `qrCodeStatus` → `users/login` |
+| 曲目详情 | ✅ | 复用搜索结果字段，不额外发请求 |
 | 歌单/专辑/歌手/榜单 | ❌（v1） | 端点存在但字段多，先不做 |
+| 推荐 | ❌（v1） | 依赖登录态，先不做 |
+| 评论 | ❌（v1） | 与播放主链路无关，不做 |
+| 导入（歌单/曲目） | ❌（v1） | 依赖歌单详情 |
 
 参考来源（2 套独立实现）：
 
@@ -18,7 +20,6 @@
 - Coda → `BodianMusicAPI.swift`（`sign` 算法、`checkRight`/`audioUrl`、音质档位）
 
 ## 2. 插件声明
-
 ```ts
 // src/bodian/index.ts
 import type { PluginConfig } from '../types';
@@ -75,7 +76,6 @@ pm.definePlugin(plugin);
 ```
 
 ## 3. 常量、设备头与签名
-
 ```ts
 // src/bodian/api.ts（常量与工具）
 import type {
@@ -196,10 +196,19 @@ async function getApi<T = Record<string, any>>(
 
 > 注意：`uid`/`token` 即使未登录也要发送（`-1` / 空串），签名覆盖整条 query。若把 uid/token 放到 header 而不放 query，会导致 `sign` 不匹配。
 
-## 4. 接口与实现
+## 4. 字段映射
+| 宿主字段 | 波点字段 | 处理 |
+|---|---|---|
+| `Track.id` | `id` / `musicId` | 同时也是酷我 rid |
+| `Track.title` | `name` / `songName` | |
+| `Track.artists` | `artists[].name` / `artist` | |
+| `Track.album` | `album` | |
+| `Track.duration` | `duration` | **秒**，不要再除 1000 |
+| `Track.cover` | `albumPic` / `pic` | 相对路径拼酷我封面域 |
+| `extra.freeSign` | `freeSign` | 取链必带 |
+| `extra.cannotOnlinePlay` | `pay.cannotOnlinePlay` | 为 1 直接返回 `null` |
 
-### 4.1 搜索
-
+## 5. 搜索
 ```http
 GET https://bd-api.kuwo.cn/api/search/music/list
   ?keyword=<关键词>&pn=<0 基页码>&rn=30&correct=1&uid=-1&token=
@@ -294,8 +303,7 @@ export async function search(
 }
 ```
 
-### 4.2 取链（必须签名）
-
+## 6. 取链
 先检查播放权限：
 
 ```http
@@ -400,8 +408,7 @@ export async function getMediaSource(
 }
 ```
 
-### 4.3 歌词（复用酷我 JSON）
-
+## 7. 歌词
 波点的 `musicId` 就是酷我 `rid`，MyGo 也把曲目链接指向 `https://www.kuwo.cn/play_detail/<id>`。因此直接用酷我免签名的 JSON 歌词，避免解析 `mlyric.kuwo.cn/mobi.s` 的逐字时间轴。
 
 ```http
@@ -444,7 +451,11 @@ export async function getLyric(
   }
   return '';
 }
+```
 
+## 8. 曲目详情
+
+```ts
 export async function getMusicInfo(
   _ctx: PluginCtx,
   params: { track: Track },
@@ -453,7 +464,9 @@ export async function getMusicInfo(
 }
 ```
 
-## 5. 扫码登录
+## 9. 登录
+
+### 9.1 扫码流程
 
 ```text
 1. GET  /api/ucenter/login/qrCode
@@ -559,21 +572,17 @@ export async function loginLogout(
 }
 ```
 
-## 6. 字段映射
+### 9.2 登录失效判定
 
-| 宿主字段 | 波点字段 | 处理 |
+| 场景 | 判定 | 处理 |
 |---|---|---|
-| `Track.id` | `id` / `musicId` | 同时也是酷我 rid |
-| `Track.title` | `name` / `songName` | |
-| `Track.artists` | `artists[].name` / `artist` | |
-| `Track.album` | `album` | |
-| `Track.duration` | `duration` | **秒**，不要再除 1000 |
-| `Track.cover` | `albumPic` / `pic` | 相对路径拼酷我封面域 |
-| `extra.freeSign` | `freeSign` | 取链必带 |
-| `extra.cannotOnlinePlay` | `pay.cannotOnlinePlay` | 为 1 直接返回 `null` |
+| `credentials.token` 缺失 | 未登录 | 匿名链路；`checkRight.status=7` 时抛 `AUTH_REQUIRED` |
+| 取链返回 `token` 无效 | 已失效 | 降档后仍失败则返回 `null`，由宿主引导重登 |
+| 扫码会话超过 `LOGIN_TTL`（4 分钟） | 二维码过期 | `loginPoll` 返回 `expired` |
 
-## 7. 音质映射
+波点没有独立的 `loginRefresh`：凭证只在取链时被使用，失效表现为 `checkRight` / `audioUrl` 拒绝，不需要额外校验接口。
 
+## 10. 音质映射
 | 宿主 quality | 请求 format/br | 实际声明 |
 |---|---|---|
 | `flac` / `flac24bit` | `flac` / `2000kflac` | 按响应 `format/bitrate` |
@@ -582,8 +591,7 @@ export async function loginLogout(
 
 服务端会静默降档，禁止按“请求档位”声明；一律读 `data.format` 与 `data.bitrate`。
 
-## 8. 错误与降级
-
+## 11. 错误与降级
 | 场景 | 处理 |
 |---|---|
 | `checkRight.status=3` | 返回 `null`（不做试听裁剪） |
@@ -593,8 +601,7 @@ export async function loginLogout(
 | 二维码 `status=2` | `expired` |
 | `users/login` 无 token | `UPSTREAM_ERROR`，建议用户重扫 |
 
-## 9. 首轮联调断言
-
+## 12. 首轮联调断言
 1. 搜索“周杰伦”，`resultList` 非空，首条同时有 `id`、`freeSign`、`duration`（200~400）。
 2. `checkRight` 返回 `status` 为 `0/1/7` 之一（不是 `3` 时）。
 3. `audioUrl` 返回 `audioHttpsUrl`，`HEAD` 请求返回 `200/206`。
@@ -602,8 +609,7 @@ export async function loginLogout(
 5. `pn=0` 与 `pn=1` 结果不同，确认页码是 0 基。
 6. `loginStart('qr')` 的 `url` 能被波点 App 识别；`qrCodeStatus` 最终到 `3`，`users/login` 返回 `token`。
 
-## 10. 风险
-
+## 13. 风险
 - `sign` 的排序对象是**编码后 query 的字符**，不是参数键；改编码方式（例如把空格编成 `%20`）会直接签名失败。
 - 设备号必须持久化；每次启动都换 `devid` 会触发风控。
 - 波点与酷我共用曲库 id，但版权状态不同；酷我能播不代表波点能播，仍以 `checkRight` 为准。

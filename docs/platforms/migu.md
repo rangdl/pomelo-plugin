@@ -1,16 +1,20 @@
 # 咪咕音乐（Migu）插件实施方案
 
 > 目标：`pm.source.migu`，源 key `mg`。匿名可搜索/取链/歌词；扫码登录后可读 `pacmtoken`，用于 HQ/SQ 与会话型接口。
-
 ## 1. 结论与范围
-
 | 能力 | 是否实现 | 说明 |
 |---|---|---|
 | 搜索（music） | ✅ | `c.musicapp.migu.cn/v1.0/content/search_all.do` |
 | 取链 | ✅ | `strategy/listen-url/h5/v2.4`，响应为二进制 XOR 加密 |
 | 歌词 | ✅ | 搜索结果自带 `lyricUrl`，直接下载 LRC |
 | 扫码登录 | ✅ | passport `qrcLogin` → `qrcquery` → `token-validate` 拿 `pacmtoken` |
-| 歌单/专辑/歌手/榜单/推荐/评论 | ❌（v1） | 匿名端点存在但字段多，先不做 |
+| 曲目详情 | ✅ | 复用搜索结果字段，不额外发请求 |
+| 榜单 | ✅ | `MIGUM2.0/v1.0/content/querycontentbyId.do?columnId=`（§10） |
+| 歌单推荐 | ✅ | `pc/bmw/page-data/playlist-square-recommend/v1.0`（§11） |
+| 歌单详情 | ✅ | `MIGUM3.0/resource/playlist/song/v2.0`（§12） |
+| 专辑/歌手 | ❌（v1） | 端点存在但字段多，先不做 |
+| 评论 | ❌（v1） | 与播放主链路无关，不做 |
+| 导入（歌单/曲目） | ❌（v1） | 依赖歌单/专辑详情 |
 
 参考来源（3 套独立实现）：
 
@@ -19,7 +23,6 @@
 - Listen1 → `migu.js`（搜索字段兼容）
 
 ## 2. 插件声明
-
 ```ts
 // src/migu/index.ts
 import type { PluginConfig } from '../types';
@@ -84,7 +87,6 @@ pm.definePlugin(plugin);
 ```
 
 ## 3. 常量、请求头与 XOR 解密
-
 ```ts
 // src/migu/api.ts（常量与工具）
 import type {
@@ -265,10 +267,20 @@ function toTrack(raw: Record<string, any>): Track | null {
 }
 ```
 
-## 4. 接口与实现
+## 4. 字段映射
+| 宿主字段 | 咪咕字段 | 处理 |
+|---|---|---|
+| `Track.id` | `contentId` | |
+| `Track.title` | `songName` | |
+| `Track.artists` | `singers[].name` / `singer` | 字符串时按分隔符拆 |
+| `Track.album` | `album.name` / `albums[0].name` / `albumTitle` | |
+| `Track.duration` | `interval` | 毫秒 → 秒 |
+| `Track.cover` | `imgItems[imgSizeType=02].img` | `//` → `https:` |
+| `extra.copyrightId` | `copyrightId` | 取链需要 |
+| `extra.resourceType` | `resourceType` | 缺省 `2` |
+| `extra.lyricUrl` | `lyricUrl` | |
 
-### 4.1 搜索
-
+## 5. 搜索
 ```http
 GET https://c.musicapp.migu.cn/v1.0/content/search_all.do
   ?text=<关键词>&pageNo=1&pageSize=30&isCopyright=1&sort=1
@@ -330,8 +342,7 @@ export async function search(
 }
 ```
 
-### 4.2 取链（二进制解密）
-
+## 6. 取链
 ```http
 GET https://c.musicapp.migu.cn/strategy/listen-url/h5/v2.4
   ?contentId=<id>&resourceType=2&netType=01&toneFlag=<PQ|HQ|SQ>&scene=
@@ -429,8 +440,7 @@ export async function getMediaSource(
 
 > 如果 `h5/v2.4` 某天整体失效，备选是 MyGo 使用的 `POST https://c.musicapp.migu.cn/strategy/pc/listen/v2.0`（参数相同，另带 `copyrightId`，响应为 AES 加密）。本方案不把它作为主路径，避免引入第二套解密。
 
-### 4.3 歌词
-
+## 7. 歌词
 搜索结果的 `lyricUrl` 就是 LRC 地址（经常是 `http://`），直接取文本。
 
 ```ts
@@ -450,8 +460,7 @@ export async function getLyric(
 }
 ```
 
-### 4.4 曲目详情
-
+## 8. 曲目详情
 ```ts
 export async function getMusicInfo(
   _ctx: PluginCtx,
@@ -461,7 +470,9 @@ export async function getMusicInfo(
 }
 ```
 
-## 5. 扫码登录
+## 9. 登录
+
+### 9.1 扫码流程
 
 流程（三套实现中 MyGo 最完整）：
 
@@ -663,22 +674,239 @@ export async function loginLogout(
 }
 ```
 
-## 6. 字段映射
+### 9.2 登录失效判定
 
-| 宿主字段 | 咪咕字段 | 处理 |
+| 场景 | 判定 | 处理 |
 |---|---|---|
-| `Track.id` | `contentId` | |
-| `Track.title` | `songName` | |
-| `Track.artists` | `singers[].name` / `singer` | 字符串时按分隔符拆 |
-| `Track.album` | `album.name` / `albums[0].name` / `albumTitle` | |
-| `Track.duration` | `interval` | 毫秒 → 秒 |
-| `Track.cover` | `imgItems[imgSizeType=02].img` | `//` → `https:` |
-| `extra.copyrightId` | `copyrightId` | 取链需要 |
-| `extra.resourceType` | `resourceType` | 缺省 `2` |
-| `extra.lyricUrl` | `lyricUrl` | |
+| `credentials.pacmtoken` 缺失 | 未登录 | 匿名只取 `PQ` 档 |
+| 取链返回 `290001` 等登录态错误 | 已失效 | 抛 `AUTH_EXPIRED`，宿主引导重新扫码 |
+| `token-validate` 非 `000000` | 换取失败 | `loginPoll` 返回 `error`，建议用户重扫 |
 
-## 7. 音质映射
+`pacmtoken` 由 `token-validate` 一次性换取，没有续期接口；过期后只能重新扫码，因此 `loginRefresh` 不做静默续期，仅判断凭证是否存在。
 
+## 10. 榜单
+
+榜单列表从排行首页接口取，返回结构是「分组 → 榜单」：
+
+```http
+GET https://app.c.nf.migu.cn/pc/bmw/rank/rank-index/v1.0
+```
+
+响应 `data.contents[]` 每个分组有 `style`（如「咪咕特色榜」）与 `contents[]`，后者每项含 `rankId` / `rankName` / `imageUrl`。整理成 `TopListGroup[]` 直接返回即可。
+
+榜单详情：
+
+```http
+GET https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/querycontentbyId.do
+  ?columnId=<rankId>&needAll=0
+```
+
+响应 `columnInfo.contents[].objectInfo[]`，字段与搜索结果同源：
+
+| 宿主字段 | 咪咕字段 |
+|---|---|
+| `Track.id` | `contentId` |
+| `Track.title` | `songName` |
+| `Track.artists` | `singer`（`、` 分隔） / `artists[]` |
+| `Track.album` | `album` / `albumName` |
+| `Track.duration` | `duration` / `length`（毫秒） |
+| `Track.cover` | `albumImgs[]` / `img1` / `img2` / `img3` |
+| `extra.copyrightId` | `copyrightId`（取链必带） |
+| `extra.lyricUrl` | `lrcUrl` |
+
+```ts
+const RANK_INDEX = 'https://app.c.nf.migu.cn/pc/bmw/rank/rank-index/v1.0';
+const RANK_DETAIL = 'https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/querycontentbyId.do';
+
+export async function getTopLists(ctx: PluginCtx): Promise<TopListGroup[]> {
+  const res = await ctx.http.get<Record<string, any>>(RANK_INDEX, {
+    headers: BASE_HEADERS,
+    timeout: 20000,
+  });
+  const body = res.data || {};
+  if (String(body.code) !== '000000') return [];
+
+  const groups: TopListGroup[] = [];
+  for (const section of body?.data?.contents || []) {
+    const items: TopList[] = (section?.contents || [])
+      .map((raw: AnyRecord): TopList | null => {
+        const id = raw?.rankId;
+        if (!id) return null;
+        return {
+          id: String(id),
+          title: String(raw.rankName || ''),
+          cover: https(raw.imageUrl) || undefined,
+        };
+      })
+      .filter((item: TopList | null): item is TopList => !!item && !!item.title);
+    if (items.length) groups.push({ title: String(section.style || '咪咕榜单'), items });
+  }
+  return groups;
+}
+
+export async function getTopListDetail(
+  ctx: PluginCtx,
+  params: { topList: TopList; page: number },
+): Promise<Page<Track>> {
+  const page = Math.max(1, Math.floor(params.page || 1));
+  const res = await ctx.http.get<Record<string, any>>(RANK_DETAIL, {
+    params: { columnId: params.topList.id, needAll: 0 },
+    headers: BASE_HEADERS,
+    timeout: 20000,
+  });
+  const body = res.data || {};
+  if (String(body.code) !== '000000') {
+    throw ctx.error('UPSTREAM_ERROR', `咪咕榜单 code=${String(body.code)}`, { retryable: true });
+  }
+
+  // 榜单详情一次返回全部曲目（约 50 首），分页在本地切
+  const raw = body?.columnInfo?.contents || [];
+  const all = raw
+    .map((row: AnyRecord) => toTrack(row?.objectInfo))
+    .filter((item: Track | null): item is Track => !!item);
+
+  const start = (page - 1) * PAGE_SIZE;
+  return {
+    items: all.slice(start, start + PAGE_SIZE),
+    hasMore: start + PAGE_SIZE < all.length,
+  };
+}
+```
+
+> 榜单曲目的 `objectInfo` 与搜索结果字段不完全一致：它用 `singer`（字符串，`、` 分隔）而不是 `singers[]`，时长字段是 `duration`/`length`（毫秒）。`toTrack` 里两种都要兼容。
+
+## 11. 歌单推荐
+
+歌单广场的推荐位：
+
+```http
+GET https://app.c.nf.migu.cn/pc/bmw/page-data/playlist-square-recommend/v1.0
+  ?templateVersion=2&pageNo=1
+```
+
+响应嵌套很深：`data.contents[]`（区块）→ `contents[]`（子区块）→ `contents[]`（条目）。条目里**只有带 `action` 的才是歌单**，形如：
+
+```json
+{ "action": "mgmusic://song-list-info?id=235045474", "img": "...", "logEvent": { "resourceId": "235045474" } }
+```
+
+`action` 里的 `id` 就是 `playlistId`。提取规则：
+
+```ts
+const SQUARE = 'https://app.c.nf.migu.cn/pc/bmw/page-data/playlist-square-recommend/v1.0';
+const ACTION_ID = /song-list-info\?id=(\d+)/;
+
+export async function getRecommend(ctx: PluginCtx): Promise<RecommendGroup[]> {
+  const res = await ctx.http.get<Record<string, any>>(SQUARE, {
+    params: { templateVersion: 2, pageNo: 1 },
+    headers: BASE_HEADERS,
+    timeout: 20000,
+  });
+  const body = res.data || {};
+  if (String(body.code) !== '000000') return [];
+
+  const items: Sheet[] = [];
+  const seen = new Set<string>();
+
+  // 递归遍历：条目结构层级不固定，按 action 识别歌单
+  const walk = (node: any): void => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+      return;
+    }
+    const action = typeof node.action === 'string' ? node.action : '';
+    const matched = action.match(ACTION_ID);
+    if (matched) {
+      const id = matched[1];
+      if (!seen.has(id)) {
+        seen.add(id);
+        items.push({
+          id,
+          title: htmlDecode(node.txt || node.title || ''),
+          cover: https(node.img) || undefined,
+        });
+      }
+    }
+    Object.keys(node).forEach((key) => walk(node[key]));
+  };
+  walk(body?.data?.contents);
+
+  return items.length ? [{ title: '推荐歌单', items }] : [];
+}
+```
+
+> 条目常常没有独立标题（`txt` 是区块标题），此时 `title` 会退化为区块名。真正的歌单名在 §12 的 `getMusicSheetInfo` 里从歌单详情拿；推荐位只负责给出可点的条目。
+
+## 12. 歌单详情
+
+```http
+GET https://app.c.nf.migu.cn/MIGUM3.0/resource/playlist/song/v2.0
+  ?pageNo=<1 基>&pageSize=30&playlistId=<id>
+```
+
+响应 `data.songList[]` 与 `data.totalCount`。曲目字段与搜索**不同**，是 v5 结构：
+
+| 宿主字段 | 咪咕 v5 字段 |
+|---|---|
+| `Track.id` | `contentId` |
+| `Track.title` | `songName` |
+| `Track.artists` | `singerList[].name` |
+| `Track.album` | `album` |
+| `Track.duration` | `duration`（毫秒） |
+| `Track.cover` | `img1` / `img2` / `img3` |
+| `extra.copyrightId` | `copyrightId` |
+
+```ts
+const PLAYLIST_SONG = 'https://app.c.nf.migu.cn/MIGUM3.0/resource/playlist/song/v2.0';
+
+export async function getMusicSheetInfo(
+  ctx: PluginCtx,
+  params: { sheet: Sheet; page: number },
+): Promise<Page<Track>> {
+  const page = Math.max(1, Math.floor(params.page || 1));
+  const res = await ctx.http.get<Record<string, any>>(PLAYLIST_SONG, {
+    params: { pageNo: page, pageSize: PAGE_SIZE, playlistId: params.sheet.id },
+    headers: BASE_HEADERS,
+    timeout: 20000,
+  });
+  const body = res.data || {};
+  if (String(body.code) !== '000000') {
+    throw ctx.error(
+      body.code === '200002' ? 'NOT_FOUND' : 'UPSTREAM_ERROR',
+      `咪咕歌单 code=${String(body.code)}`,
+      { retryable: body.code !== '200002' },
+    );
+  }
+
+  const list = body?.data?.songList || [];
+  const total = Number(body?.data?.totalCount || 0);
+  const items = list
+    .map((raw: AnyRecord) => toTrackV5(raw))
+    .filter((item: Track | null): item is Track => !!item);
+
+  return {
+    items,
+    hasMore: total > 0 ? page * PAGE_SIZE < total : items.length >= PAGE_SIZE,
+  };
+}
+```
+
+注意：歌单详情用的是**手机版 Referer**（`https://m.music.migu.cn/`），与搜索/取链的 `h5.nf.migu.cn` 不同；混用会被返回 `299997 请求不支持`。`BASE_HEADERS` 之外需要单独覆盖 `Referer`。
+
+## 13. 其他能力
+
+| 能力 | 结论 | 依据 |
+|---|---|---|
+| 专辑详情 | ❌ v1 不做 | `v1.0/album/albumInfo.do` 可用但字段与搜索差异大，收益低于成本 |
+| 歌手详情 / 歌手作品 | ❌ v1 不做 | 无稳定的匿名分页端点 |
+| 评论 | ❌ v1 不做 | 与播放主链路无关 |
+| 导入（歌单/曲目） | ✅ 可做（依赖 §12） | 歌单详情已可用，导入按 `playlistId` 解析即可，v1 未实现 |
+| 登录 | ✅ | 见 §9，`pacmtoken` 扫码 |
+
+> 咪咕的匿名能力比早期评估的强：榜单、歌单推荐、歌单详情都免登录可用，已补入 §10~§12。
+
+## 14. 音质映射
 | 宿主 quality | toneFlag 顺序 | 实际标记 |
 |---|---|---|
 | `flac` | `SQ → HQ → PQ` | `SQ` 返回 flac |
@@ -687,8 +915,7 @@ export async function loginLogout(
 
 匿名通常只能拿到 `PQ`；`SQ/HQ` 失败会自动降档，不会报错。
 
-## 8. 错误与降级
-
+## 15. 错误与降级
 | 场景 | 处理 |
 |---|---|
 | 搜索 `code != 000000` | `UPSTREAM_ERROR` |
@@ -697,16 +924,18 @@ export async function loginLogout(
 | 登录态失效（`290001` 等） | 抛 `AUTH_EXPIRED`，宿主重新引导登录 |
 | 二维码 `4072` | `expired` |
 
-## 9. 首轮联调断言
-
+## 16. 首轮联调断言
 1. 搜索“周杰伦”，`code === '000000'`，首条有 `contentId`、`copyrightId`、`imgItems`。
 2. 对首条调 `getMediaSource(quality:'128k')`，`decodeBody` 结果以 `{` 开头，`data.url` 可播放。
 3. 未登录时请求 `flac`，应自动落到 `PQ` 并返回 `quality:'128k'`，而不是抛错。
 4. `loginStart('qr')` 返回的 `image` 是 `data:image/jpeg;base64,` 开头；手机扫码后 `loginPoll` 依次经历 `waiting → scanned → confirmed`。
 5. `confirmed` 的 `credentials.pacmtoken` 非空，带上它再取 `flac` 应成功（账号有会员时）。
+6. `getTopLists()` 返回按分组组织的榜单，至少含「咪咕特色榜」一组。
+7. `getTopListDetail(27553319, 1)` 返回 30 条，首条有 `id`、`copyrightId`、`album`、`duration`。
+8. `getRecommend()` 返回 12 个歌单，`id` 全为纯数字。
+9. `getMusicSheetInfo(<推荐歌单 id>, 1)` 返回 30 条；换成 h5 Referer 应返回 `299997`——确认 Referer 不能混用。
 
-## 10. 风险
-
+## 17. 风险
 - passport 二维码是 JPEG 图片而不是二维码文本；PM 宿主支持直接渲染 `image`，所以不需要在插件里解码图片（MyGo 解码是为了兼容只接受文本的宿主）。
 - `h5/v2.4` 的 XOR 前缀是 `AB CD 01`；若响应直接是 JSON，`decodeBody` 会原样返回，不会误伤。
 - 咪咕会按 IP/账号限流；搜索结果里没有 `copyrightId` 的曲目不要尝试取链，直接返回 `null`。

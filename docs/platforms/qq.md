@@ -1,9 +1,7 @@
 # QQ 音乐插件实施方案
 
 > 目标：`pm.source.qq`，源 key `qq`。搜索/取链/歌词三条主链路已完整可实施；登录默认采用 **Cookie 表单导入**。宿主已支持 `redirect: 'manual'`，QQ 扫码登录可按 §9 的跳转循环实现，但本方案暂不默认实现。
-
 ## 1. 结论与范围
-
 | 能力 | 是否实现 | 说明 |
 |---|---|---|
 | 搜索（music） | ✅ | `c.y.qq.com/soso/fcgi-bin/client_search_cp` |
@@ -11,7 +9,11 @@
 | 歌词 | ✅ | `c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg` |
 | 登录（Cookie 导入） | ✅ | 表单填 `uin` + `qm_keyst` |
 | 登录（App 扫码） | ✅ 宿主已支持 | `redirect: 'manual'` + `location` 头可逐跳收集 Cookie；见 §9 |
-| 歌单/专辑/歌手/榜单/评论 | ❌（v1） | 写操作要 `g_tk`，本期不做 |
+| 曲目详情 | ✅ | 复用搜索结果字段，不额外发请求 |
+| 榜单 | ✅ | `musicu` `GetDetail` + 逐曲 `get_song_detail` 补 songmid（§10） |
+| 歌单推荐 | ✅ | `PlaylistSquare.GetRecommendFeed`（§11） |
+| 歌单/专辑/歌手 | ❌（v1） | 写操作要 `g_tk`，本期不做 |
+| 评论 | ❌（v1） | 需要 `g_tk`，本期不做 |
 
 参考来源（4 套独立实现）：
 
@@ -21,7 +23,6 @@
 - `fuzz1og/mplayer` → `qqDirect.ts`（musicu 请求形状、vkey 字段）
 
 ## 2. 插件声明
-
 ```ts
 // src/qq/index.ts
 import type { PluginConfig } from '../types';
@@ -93,7 +94,6 @@ pm.definePlugin(plugin);
 ```
 
 ## 3. 常量与请求封装
-
 ```ts
 // src/qq/api.ts（常量与工具）
 import type {
@@ -211,8 +211,19 @@ async function musicu(
 }
 ```
 
-## 4. 搜索
+## 4. 字段映射
+| 宿主字段 | QQ 字段 | 处理 |
+|---|---|---|
+| `Track.id` | `songmid` | |
+| `Track.title` | `songname` | |
+| `Track.artists` | `singer[].name` | |
+| `Track.album` | `albumname` | |
+| `Track.duration` | `interval` | 已是秒 |
+| `Track.cover` | `albummid` | 拼 `y.gtimg.cn/music/photo_new/T002R300x300M000{mid}.jpg` |
+| `extra.mediaMid` | `media_mid` / `file.media_mid` | 取链 filename 必带 |
+| `extra.songid` | `songid` | 旧接口备用 |
 
+## 5. 搜索
 ```http
 GET https://c.y.qq.com/soso/fcgi-bin/client_search_cp
   ?ct=24&qqmusic_ver=1298&remoteplace=txt.yqq.top&t=0&aggr=1&cr=1
@@ -304,10 +315,7 @@ export async function search(
 }
 ```
 
-## 5. 取链
-
-### 5.1 匿名（128k）
-
+## 6. 取链
 ```json
 POST https://u.y.qq.com/cgi-bin/musicu.fcg
 {
@@ -328,8 +336,6 @@ POST https://u.y.qq.com/cgi-bin/musicu.fcg
 ```
 
 响应 `req_0.data.midurlinfo[0].purl`，拼 `https://dl.stream.qqmusic.qq.com/`。
-
-### 5.2 登录（320k / flac / hires）
 
 ```json
 POST https://u.y.qq.com/cgi-bin/musicu.fcg
@@ -474,8 +480,7 @@ export async function getMediaSource(
 }
 ```
 
-## 6. 歌词
-
+## 7. 歌词
 ```http
 GET https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg
   ?songmid=<songmid>&format=json&nobase64=1&g_tk=5381
@@ -575,7 +580,22 @@ export async function getMusicInfo(
 }
 ```
 
-## 7. Cookie 登录（form）
+## 8. 曲目详情
+
+`getMusicInfo` 不额外发请求：搜索响应已带齐标题、歌手、专辑、封面、时长，直接原样返回 `track`。
+
+```ts
+export async function getMusicInfo(
+  _ctx: PluginCtx,
+  params: { track: Track },
+): Promise<Track> {
+  return params.track;
+}
+```
+
+## 9. 登录
+
+### 9.1 Cookie 表单导入（默认实现）
 
 宿主对 `type:'form'` 的交互：先展示 `fields`，用户填写后调用 `loginStart({ method:'cookie', inputs })`。因此在 `loginStart` 里直接校验并返回 `confirmed`。
 
@@ -639,28 +659,6 @@ export async function loginLogout(
 }
 ```
 
-## 8. 音质与字段映射
-
-| 宿主 quality | filename | 匿名 | 登录 |
-|---|---|---|---|
-| `128k` | `M500…mp3` | ✅ | ✅ |
-| `320k` | `M800…mp3` | ❌ | ✅ |
-| `flac` | `F000…flac` | ❌ | ✅ |
-| `flac24bit` | `RS01…flac` | ❌ | ✅ |
-
-| 宿主字段 | QQ 字段 | 处理 |
-|---|---|---|
-| `Track.id` | `songmid` | |
-| `Track.title` | `songname` | |
-| `Track.artists` | `singer[].name` | |
-| `Track.album` | `albumname` | |
-| `Track.duration` | `interval` | 已是秒 |
-| `Track.cover` | `albummid` | 拼 `y.gtimg.cn/music/photo_new/T002R300x300M000{mid}.jpg` |
-| `extra.mediaMid` | `media_mid` / `file.media_mid` | 取链 filename 必带 |
-| `extra.songid` | `songid` | 旧接口备用 |
-
-## 9. QQ 扫码登录的实现路径（宿主已具备能力）
-
 Coda 的扫码流程是：
 
 ```text
@@ -680,8 +678,211 @@ PM 的实现方式：
 
 宿主不返回 `response.url`，但 manual 模式下每跳的 `location` 已经足够拼出完整链路。本方案默认仍用 Cookie 表单，扫码流程留作可选实现（`login.methods` 里增加 `qr` 即可）。
 
-## 10. 错误与降级
+### 9.2 App 扫码（可选实现，宿主已具备能力）
 
+## 10. 榜单
+
+榜单列表直接内置（接口 `fcg_myqq_toplist.fcg` 可用，但返回 60+ 个且含大量运营位，内置常用榜单更可控）。
+
+```ts
+const TOP_LISTS: TopList[] = [
+  { id: '4', title: '流行指数榜' },
+  { id: '26', title: '热歌榜' },
+  { id: '27', title: '新歌榜' },
+  { id: '62', title: '飙升榜' },
+  { id: '58', title: '说唱榜' },
+  { id: '28', title: '网络歌曲榜' },
+  { id: '5', title: '内地榜' },
+  { id: '3', title: '欧美榜' },
+  { id: '59', title: '香港地区榜' },
+  { id: '61', title: '台湾地区榜' },
+  { id: '16', title: '韩国榜' },
+  { id: '17', title: '日本榜' },
+  { id: '29', title: '影视金曲榜' },
+  { id: '60', title: '抖快榜' },
+  { id: '63', title: 'DJ舞曲榜' },
+  { id: '65', title: '国风热歌榜' },
+  { id: '72', title: '动漫音乐榜' },
+  { id: '73', title: '游戏音乐榜' },
+];
+
+export async function getTopLists(): Promise<TopList[]> {
+  return TOP_LISTS;
+}
+```
+
+榜单详情用 `musicu` 的 `GetDetail`，**匿名可用**：
+
+```http
+POST https://u.y.qq.com/cgi-bin/musicu.fcg
+Content-Type: application/json
+
+{
+  "toplist": {
+    "module": "musicToplist.ToplistInfoServer",
+    "method": "GetDetail",
+    "param": { "topid": 26, "num": 300, "period": "" }
+  },
+  "comm": { "uin": 0, "format": "json", "ct": 20, "cv": 1859 }
+}
+```
+
+响应路径：`toplist.data.data.song[]`，`totalNum` 是总曲数。**注意这里是 `song` 不是 `songInfoList`**（参考项目的旧代码用 `songInfoList`，当前接口已改）。
+
+`song[]` 的元素是精简结构，只有 `songId` / `title` / `singerName` / `albumMid` / `cover` / `interval` 等展示字段，**没有 `mid`（songmid）**，而取链必须用 songmid。因此榜单曲目要补一次详情：
+
+```http
+POST https://u.y.qq.com/cgi-bin/musicu.fcg
+
+{
+  "comm": { "uin": 0, "format": "json", "ct": 24, "cv": 0 },
+  "req_0": {
+    "module": "music.pf_song_detail_svr",
+    "method": "get_song_detail",
+    "param": { "song_id": 104814582 }
+  }
+}
+```
+
+`req_0.data.track_info` 里有 `mid` / `singer[]` / `album.mid` / `interval`，再走 §4 的 `toTrack` 归一。
+
+```ts
+export async function getTopListDetail(
+  ctx: PluginCtx,
+  params: { topList: TopList; page: number },
+): Promise<Page<Track>> {
+  const page = Math.max(1, Math.floor(params.page || 1));
+  const body = await musicu(ctx, {
+    toplist: {
+      module: 'musicToplist.ToplistInfoServer',
+      method: 'GetDetail',
+      param: { topid: Number(params.topList.id), num: 300, period: '' },
+    },
+    comm: { uin: 0, format: 'json', ct: 20, cv: 1859 },
+  });
+
+  const data = body?.toplist?.data?.data || {};
+  const list: any[] = Array.isArray(data.song) ? data.song : [];
+  const slice = list.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+
+  // song[] 没有 songmid，必须按 songId 补详情才能取链
+  const items: Track[] = [];
+  for (const raw of slice) {
+    const songId = raw?.songId ?? raw?.id;
+    if (!songId) continue;
+    try {
+      const detail = await musicu(ctx, {
+        comm: { uin: 0, format: 'json', ct: 24, cv: 0 },
+        req_0: {
+          module: 'music.pf_song_detail_svr',
+          method: 'get_song_detail',
+          param: { song_id: Number(songId) },
+        },
+      });
+      const track = toTrack(detail?.req_0?.data?.track_info || {});
+      if (track) items.push(track);
+    } catch {
+      // 单曲详情失败不影响整页
+    }
+  }
+
+  return { items, hasMore: page * PAGE_SIZE < Number(data.totalNum || list.length) };
+}
+```
+
+> 逐条补详情是 N 次请求。榜单一次 300 首、每页 30 首，单页最多 30 次请求，在 45s 超时内可接受。若要压缩成 1 次请求，可改为按 `songId` 批量查 `musicu` 的 `music.trackInfo.UniformRuleCtrl`——但该接口当前返回 `code:10006`（已停用），所以只能逐条。
+
+## 11. 歌单推荐
+
+歌单广场用 `PlaylistSquare.GetRecommendFeed`，匿名可用：
+
+```http
+POST https://u.y.qq.com/cgi-bin/musicu.fcg
+
+{
+  "comm": { "cv": 1602, "ct": 20, "format": "json" },
+  "req_0": {
+    "module": "music.playlist.PlaylistSquare",
+    "method": "GetRecommendFeed",
+    "param": { "From": 0, "Size": 12 }
+  }
+}
+```
+
+响应有两种结构，都要兼容：
+
+- `req_0.data.List[].Playlist.basic`：`tid`、`title`、`cover.default_url`、`song_cnt`、`creator.nick`
+- `req_0.data.v_playlist[]`：`tid`、`title`、`cover_url_medium`、`song_cnt`、`creator_info.nick`
+
+```ts
+export async function getRecommend(ctx: PluginCtx): Promise<RecommendGroup[]> {
+  const body = await musicu(ctx, {
+    comm: { cv: 1602, ct: 20, format: 'json' },
+    req_0: {
+      module: 'music.playlist.PlaylistSquare',
+      method: 'GetRecommendFeed',
+      param: { From: 0, Size: 12 },
+    },
+  });
+
+  const data = body?.req_0?.data || {};
+  let items: Sheet[] = [];
+
+  if (Array.isArray(data.List) && data.List.length) {
+    items = data.List.map((row: any) => {
+      const basic = row?.Playlist?.basic || row;
+      return {
+        id: String(basic.tid || basic.id || ''),
+        title: String(basic.title || basic.name || ''),
+        cover: https(basic.cover?.default_url || basic.cover?.url) || undefined,
+        creator: basic.creator?.nick,
+        trackCount: basic.song_cnt,
+      };
+    });
+  } else if (Array.isArray(data.v_playlist)) {
+    items = data.v_playlist.map((row: any) => ({
+      id: String(row.tid || ''),
+      title: String(row.title || row.name || ''),
+      cover: https(row.cover_url_medium || row.coverUrl) || undefined,
+      creator: row.creator_info?.nick,
+      trackCount: row.song_cnt,
+    }));
+  }
+
+  const filtered = items.filter((item) => item.id && item.title);
+  return filtered.length ? [{ title: '推荐歌单', items: filtered }] : [];
+}
+```
+
+> 推荐位的条目点开时宿主会调 `getMusicSheetInfo`，而 QQ 的歌单详情仍需 `g_tk`（见 §12），因此 v1 的推荐位**只展示、不可展开**。若要可展开，需要先补齐歌单详情。
+
+## 12. 其他能力
+
+| 能力 | 结论 | 依据 |
+|---|---|---|
+| 歌单详情 | ❌ v1 不做 | `c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg` 匿名可取公开歌单，但分页字段不稳定；v1 先不做 |
+| 歌单 / 专辑搜索 | ❌ v1 不做 | 搜索接口支持 `t=2/8`，但返回结构与 `data.song.list` 不同，需要另写一套映射 |
+| 专辑详情 | ❌ v1 不做 | 需要 `albummid` + 另一套 fcgi 接口，字段与搜索不共用 |
+| 歌手详情 / 歌手作品 | ❌ v1 不做 | `singer` 搜索可用，但歌手作品分页依赖 `singermid` + 多接口 |
+| 榜单 | ✅ 见 §10 | `musicu` 的 `musicToplist.ToplistInfoServer.GetDetail`，匿名可用，不需要 `g_tk` |
+| 歌单推荐 | ✅ 见 §11 | `music.playlist.PlaylistSquare.GetRecommendFeed`，匿名可用 |
+| 评论 | ❌ v1 不做 | 写操作与读取都要 `g_tk`，本期不做 |
+| 导入（歌单/曲目） | ❌ v1 不做 | 依赖歌单详情 |
+
+> 榜单与歌单推荐走 `musicu`，与取链共用同一套请求封装，**不需要 `g_tk`**（早先判断有误，已按实际请求更正）。歌单/专辑详情、评论仍需 `g_tk` 或额外签名，统一放到后续版本。
+
+## 13. 音质映射
+
+| 宿主 quality | filename 前缀 | 匿名 | 登录 | 声明音质 |
+|---|---|---|---|---|
+| `128k` | `M500…mp3` | ✅ | ✅ | `128k` |
+| `320k` | `M800…mp3` | ❌ 自动落回 128k | ✅ | `320k` |
+| `flac` | `F000…flac` | ❌ 自动落回 128k | ✅ | `flac` |
+| `flac24bit` | `RS01…flac` | ❌ 自动落回 128k | ✅ | `flac24bit` |
+
+匿名时 `requestVkey` 内部固定走 `CgiGetVkey`，只会拿到 `M500`；`getMediaSource` 在匿名分支直接跳过高于 `128k` 的档位，不会发出无效请求，也不会返回假的高档位标记。
+
+## 14. 错误与降级
 | 场景 | 处理 |
 |---|---|
 | 搜索 `code != 0` | `UPSTREAM_ERROR` |
@@ -690,18 +891,20 @@ PM 的实现方式：
 | `purl` 为空 | 降档；全空返回 `null` |
 | 登录凭证过期 | `loginRefresh` 返回 `expired`，宿主重新弹表单 |
 | 歌词 `retcode != 0` | 返回空歌词，不抛错 |
+| 已登录但 `purl` 全空 | 先降档；仍空返回 `null`，不抛 `AUTH_EXPIRED`（Cookie 可能只是过期，宿主会引导重登） |
+| Cookie 缺失 `uin` 或 `qm_keyst` | 视为未登录，按匿名链路取链 |
 
-## 11. 首轮联调断言
-
+## 15. 首轮联调断言
 1. 搜索“周杰伦”，`data.song.list` 非空，首条 `songmid` 长度 14、`interval` 为秒。
 2. 匿名 `getMediaSource('128k')` 返回 `dl.stream.qqmusic.qq.com` 的 URL，`HEAD` 返回 `200/206`。
 3. 匿名请求 `320k` 时必须自动落回 `128k`，不能返回 320k 的假标记。
 4. 歌词 `nobase64=1` 返回以 `[` 开头；若返回 base64，`decodeMaybeBase64` 能还原。
 5. 粘贴正确 Cookie 后，`getMediaSource('320k')` 的 filename 以 `M800` 开头且 `purl` 非空。
 6. 清空 `qm_keyst` 后调 `loginRefresh`，返回 `expired`。
+7. `getTopListDetail('26', 1)` 返回 30 条，首条 `id` 是 14 位 songmid，且 `extra.mediaMid` 非空。
+8. `getRecommend()` 返回 1 组 12 个歌单，每个都有 `id`、`title`、`cover`。
 
-## 12. 风险
-
+## 16. 风险
 - `media_mid` 不是 `songmid` 时，filename 拼错会直接 `purl` 为空；必须优先用搜索结果里的 `media_mid`。
 - QQ 对匿名 vkey 有频控，连续取链失败时不要无限重试；`UPSTREAM_ERROR` 的 `retryable` 交给宿主兜底链。
 - Cookie 导入的 `uin` 若是微信登录，Cookie 里可能是 `wxuin`；表单允许用户填 `wxuin`，同时 `loginType` 选 1。
