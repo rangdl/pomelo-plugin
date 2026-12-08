@@ -361,6 +361,85 @@ test('最近收听解包 info 并归一秒级时长', async () => {
   assert.equal(page.items[0].extra.album_audio_id, 985899920);
 });
 
+test('概念版最近收听走 Lite 主列表，按 mxid 归并、去删除、时间倒序', async () => {
+  const config = loadPlugin(bundledConcept, 'kugou-concept.js');
+  const ctx = createMockCtx({
+    auth: { token: 'T', userid: 'U' },
+    routes: {
+      'GET https://gateway.kugou.com/playhistory/youth/v1/get_songs': () => ({
+        status: 200,
+        body: {
+          status: 1,
+          data: {
+            bp_finished: true,
+            songs: [
+              { mxid: 1, ot: 100, op: 1, info: { name: 'A', singername: '甲', hash: 'H1', timelen: 100000, mixsongid: 1 } },
+              { mxid: 2, ot: 200, op: 1, info: { name: 'B', singername: '乙', hash: 'H2', timelen: 100000, mixsongid: 2 } },
+              // 同一首歌又播了一次：应只保留最新时间
+              { mxid: 1, ot: 300, op: 1, info: { name: 'A', singername: '甲', hash: 'H1', timelen: 100000, mixsongid: 1 } },
+              { mxid: 3, ot: 150, op: 1, info: { name: 'C', singername: '丙', hash: 'H3', timelen: 100000, mixsongid: 3 } },
+              // 删除事件：C 应从列表里消失
+              { mxid: 3, ot: 400, op: 0 },
+              { mxid: 4, ot: 50, op: 1, info: { name: 'D', singername: '丁', hash: 'H4', timelen: 100000, mixsongid: 4 } },
+            ],
+          },
+        },
+      }),
+    },
+  });
+  const page = await config.getMusicSheetInfo(ctx, {
+    sheet: { id: 'history', title: '最近收听' },
+    page: 1,
+  });
+  assert.deepEqual(
+    page.items.map((item) => item.title),
+    ['A', 'B', 'D'],
+  );
+  assert.equal(ctx.__requests.length, 1);
+  assert.equal(ctx.__requests[0].method, 'GET');
+  assert.match(ctx.__requests[0].url, /\/playhistory\/youth\/v1\/get_songs\?/);
+  assert.match(ctx.__requests[0].url, /(^|&)type=1(&|$)/);
+});
+
+test('概念版最近收听主列表为空时回退标准版历史', async () => {
+  const config = loadPlugin(bundledConcept, 'kugou-concept.js');
+  const ctx = createMockCtx({
+    auth: { token: 'T', userid: 'U' },
+    routes: {
+      'GET https://gateway.kugou.com/playhistory/youth/v1/get_songs': () => ({
+        status: 200,
+        body: { status: 1, data: { bp_finished: true, songs: [] } },
+      }),
+      'POST https://gateway.kugou.com/playhistory/v1/get_songs': () => ({
+        status: 200,
+        body: {
+          status: 1,
+          data: {
+            songs: [
+              {
+                mxid: 7,
+                ot: 10,
+                op: 1,
+                info: { name: 'E', singername: '戊', hash: 'H7', timelen: 100000, mixsongid: 7 },
+              },
+            ],
+          },
+        },
+      }),
+    },
+  });
+  const page = await config.getMusicSheetInfo(ctx, {
+    sheet: { id: 'history', title: '最近收听' },
+    page: 1,
+  });
+  assert.deepEqual(
+    page.items.map((item) => item.title),
+    ['E'],
+  );
+  assert.equal(ctx.__requests.length, 2);
+  assert.equal(ctx.__requests[1].method, 'POST');
+});
+
 test('我的歌单曲目按 name/singerinfo/albuminfo 归一', async () => {
   const config = loadPlugin();
   const ctx = createMockCtx({
@@ -427,6 +506,28 @@ test('reportPlay 登录后按 album_audio_id 上报最近收听', async () => {
   assert.ok(uploaded);
   assert.equal(uploaded.songs[0].mxid, 999);
   assert.equal(uploaded.songs[0].op, 1);
+});
+
+test('reportPlay 概念版走 Lite 上传并带 type', async () => {
+  const config = loadPlugin(bundledConcept, 'kugou-concept.js');
+  const ctx = createMockCtx({
+    auth: { token: 'T', userid: 'U' },
+    routes: {
+      'POST https://gateway.kugou.com/playhistory/youth/v1/upload_songs': () => ({
+        status: 200,
+        body: { status: 1 },
+      }),
+    },
+  });
+  await config.reportPlay(ctx, {
+    track: { id: 'x', extra: { album_audio_id: 999 } },
+  });
+  assert.equal(ctx.__requests.length, 1);
+  assert.match(ctx.__requests[0].url, /\/playhistory\/youth\/v1\/upload_songs\?/);
+  const body = JSON.parse(ctx.__requests[0].body);
+  assert.equal(body.songs[0].mxid, 999);
+  assert.equal(body.songs[0].op, 1);
+  assert.equal(body.type, 1);
 });
 
 test('会员取链先匿名再带 vip 凭证请求 /v6/priv_url', async () => {

@@ -1833,23 +1833,90 @@ async function fetchDailyRecommend(ctx: PluginCtx): Promise<Track[]> {
   }
 }
 
-/** 最近收听（需要登录）。 */
-async function fetchUserHistory(ctx: PluginCtx): Promise<Track[]> {
-  const token = readSetting(ctx, 'token');
-  const userid = readSetting(ctx, 'userid');
-  if (!token || !userid) throw ctx.error('AUTH_REQUIRED', '登录后查看最近收听');
+const HISTORY_MAX_PAGES = 3;
+const HISTORY_MAX_ROWS = 150;
+
+/** 概念版主列表（type=1，酷狗概念版手机端），按 bp 翻页取操作流。 */
+async function fetchLiteHistoryRows(
+  ctx: PluginCtx,
+  token: string,
+  userid: string,
+): Promise<AnyRecord[]> {
+  const rows: AnyRecord[] = [];
+  let bp = '';
+  for (let page = 0; page < HISTORY_MAX_PAGES; page += 1) {
+    const params: AnyRecord = { userid, token, type: 1 };
+    if (bp) params.bp = bp;
+    const response = await kgRequest(ctx, {
+      url: '/playhistory/youth/v1/get_songs',
+      method: 'GET',
+      params,
+    });
+    const data = (response?.data ?? {}) as AnyRecord;
+    if (Array.isArray(data.songs)) rows.push(...data.songs);
+    const rawBp = data.bp;
+    const nextBp =
+      typeof rawBp === 'string' ? rawBp : typeof rawBp === 'number' ? String(rawBp) : '';
+    const finished = data.has_more === false || data.bp_finished === true;
+    if (finished || !nextBp || nextBp === bp || rows.length >= HISTORY_MAX_ROWS) break;
+    bp = nextBp;
+  }
+  return rows;
+}
+
+/** 标准版历史，作为概念版主列表为空时的兜底。 */
+async function fetchStandardHistoryRows(
+  ctx: PluginCtx,
+  token: string,
+  userid: string,
+): Promise<AnyRecord[]> {
   const response = await kgRequest(ctx, {
     url: '/playhistory/v1/get_songs',
     method: 'POST',
     data: { token, userid, source_classify: 'app', to_subdivide_sr: 1 },
   });
-  // 历史条目是「播放记录 + info 歌曲信息」两层，歌曲字段都在 info 里；
-  // 数组元素本身没有 hash，通用的 findTrackArray 识别不到，这里按固定层级取。
-  const data = response?.data ?? {};
-  const rawSongs: any[] = Array.isArray(data.songs) ? data.songs : [];
-  const songs = rawSongs.map((item) =>
-    item && typeof item === 'object' && item.info && typeof item.info === 'object' ? item.info : item,
-  );
+  const data = (response?.data ?? {}) as AnyRecord;
+  return Array.isArray(data.songs) ? data.songs : [];
+}
+
+/** 最近收听（需要登录）。
+ *
+ * 注意：服务端返回的 `songs[]` 是**操作流**，不是去重后的歌曲列表——
+ * 每次播放是一条 `op=1` 的 ADD，删除是一条 `op=0` 的 DELETE，同一首歌会重复出现。
+ * 官方客户端的「最近收听」会归并成唯一歌曲并按时间倒序；这里做同样的处理，
+ * 否则会出现重复项、已删除的歌曲，而且事件顺序一变整张列表看起来就完全不同。
+ *
+ * 概念版（Lite）的拉取是 GET + query，`type=1` 表示概念版手机端主列表，
+ * 不走标准版的 POST /playhistory/v1/get_songs。
+ */
+async function fetchUserHistory(ctx: PluginCtx): Promise<Track[]> {
+  const token = readSetting(ctx, 'token');
+  const userid = readSetting(ctx, 'userid');
+  if (!token || !userid) throw ctx.error('AUTH_REQUIRED', '登录后查看最近收听');
+
+  let rows = await fetchLiteHistoryRows(ctx, token, userid);
+  // 没用过概念版时主列表可能为空，退回标准版历史，至少能看到账号在其它端的记录。
+  if (rows.length === 0) rows = await fetchStandardHistoryRows(ctx, token, userid);
+
+  // 按歌曲归并：保留最后一次操作，最新操作是 DELETE 的歌曲丢弃。
+  const latest = new Map<string, { row: AnyRecord; ot: number }>();
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const info = row.info && typeof row.info === 'object' ? row.info : {};
+    const key = toText(
+      pick(row, ['mxid']) ?? pick(info, ['mixsongid', 'album_audio_id', 'audio_id', 'hash']),
+    );
+    if (!key) continue;
+    const ot = toNumber(row.ot) ?? 0;
+    const prev = latest.get(key);
+    if (!prev || ot >= prev.ot) latest.set(key, { row, ot });
+  }
+
+  const songs = [...latest.values()]
+    .filter((entry) => toNumber(entry.row.op) !== 0)
+    .sort((a, b) => b.ot - a.ot)
+    .map((entry) => entry.row.info)
+    .filter((info) => info && typeof info === 'object');
   return mapTracks(songs);
 }
 
@@ -1955,7 +2022,8 @@ export async function reportPlay(
   if (!mixsongid || mixsongid <= 0) return;
   try {
     await kgRequest(ctx, {
-      url: '/playhistory/v1/upload_songs',
+      // 概念版走 Lite 上传，和主列表（type=1）对应；落到标准版会进另一个桶。
+      url: '/playhistory/youth/v1/upload_songs',
       method: 'POST',
       params: { plat: 3 },
       data: {
@@ -1969,6 +2037,7 @@ export async function reportPlay(
         ],
         token,
         userid,
+        type: 1,
       },
     });
   } catch (error) {

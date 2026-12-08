@@ -28,13 +28,13 @@ import {
 
 pm.definePlugin({
   name: '酷狗概念版',
-  version: '1.2.0',
+  version: '1.2.1',
   apiVersion: '2.0.0',
   author: 'pomelo',
   description: '酷狗音乐音源：搜索、取链、歌词、榜单、歌单、歌手与专辑、评论、导入',
   update: {
     url: 'https://raw.githubusercontent.com/rangdl/pomelo-plugin/refs/heads/main/dist/kugou-concept.js',
-    log: 'v1.2.0：新增概念版每日 VIP 自动领取开关；修复宿主 ctx.auth 嵌套结构下的凭证读取；适配 ctx.http 新接口（不再按状态码抛错）。',
+    log: 'v1.2.1：修复「最近收听」：改走概念版主列表，按操作流去重、过滤删除并倒序；播报同步到概念版主列表。',
   },
   sources: [
     {
