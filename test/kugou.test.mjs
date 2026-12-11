@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
 
+import { deflateSync as zlibDeflateSync } from 'node:zlib';
+
 import { createMockCtx } from './mock-ctx.mjs';
 
 const bundled = readFileSync(new URL('../dist/kugou.js', import.meta.url), 'utf8');
@@ -18,6 +20,24 @@ function loadPlugin(source = bundled, filename = 'kugou.js') {
   vm.runInThisContext(source, { filename });
   assert.ok(config, '插件必须顶层调用 pm.definePlugin');
   return config;
+}
+
+
+/**
+ * 把 KRC 明文按酷狗格式加密：magic `krc1` + 异或 + zlib，最后 base64。
+ * 与插件里的 decodeKrc 互逆，用于构造真实形态的响应。
+ */
+function encryptKrc(plain) {
+  const KEY = Buffer.from([
+    0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47,
+    0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69,
+  ]);
+  const compressed = zlibDeflateSync(Buffer.from(plain, 'utf8'));
+  const body = Buffer.alloc(compressed.length);
+  for (let i = 0; i < compressed.length; i += 1) {
+    body[i] = compressed[i] ^ KEY[i % KEY.length];
+  }
+  return Buffer.concat([Buffer.from('krc1', 'ascii'), body]).toString('base64');
 }
 
 test('声明字段合法', () => {
@@ -664,7 +684,7 @@ test('KRC 转增强 LRC：字标签偏移要加行首时间', async () => {
         body: {
           content:
             req.params?.fmt === 'krc'
-              ? Buffer.from(krc, 'utf8').toString('base64')
+              ? encryptKrc(krc)
               : Buffer.from('[00:12.50]運命の華', 'utf8').toString('base64'),
         },
       }),
@@ -724,7 +744,7 @@ test('概念版也返回逐字歌词（KRC 转增强 LRC）', async () => {
         body: {
           content:
             req.params?.fmt === 'krc'
-              ? Buffer.from(krc, 'utf8').toString('base64')
+              ? encryptKrc(krc)
               : Buffer.from('[00:12.50]運命', 'utf8').toString('base64'),
         },
       }),
@@ -738,10 +758,10 @@ test('概念版也返回逐字歌词（KRC 转增强 LRC）', async () => {
   assert.equal(result.wordByWord, '[00:12.500]<00:12.500>運<00:12.800>命');
 });
 
-test('decode=true 时读 decodeContent，不是 content', async () => {
+test('KRC 由客户端解密：服务端只给密文', async () => {
   const config = loadPlugin(bundledConcept, 'kugou-concept.js');
-  // 真实接口在 decode=true 下把明文放 decodeContent，content 仍可能是
-  // base64 密文。只读 content 会拿到乱码，表现为「有歌词但逐字是空的」。
+  // 实测酷狗服务端不理会 decode 参数，content 始终是 base64 密文，
+  // 也没有 decodeContent 字段。插件必须自己解：magic + 异或 + zlib。
   const krc = '[12500,4200]<0,300,0>運<300,400,0>命';
   const ctx = createMockCtx({
     routes: {
@@ -752,10 +772,10 @@ test('decode=true 时读 decodeContent，不是 content', async () => {
       'GET https://lyrics.kugou.com/download': (req) => ({
         status: 200,
         body: {
-          // content 是密文（模拟 decode 未生效的情况）
-          content: 'AAAA',
-          decodeContent:
-            req.params?.fmt === 'krc' ? krc : '[00:12.50]運命',
+          content:
+            req.params?.fmt === 'krc'
+              ? encryptKrc(krc)
+              : Buffer.from('[00:12.50]運命', 'utf8').toString('base64'),
         },
       }),
     },
@@ -766,4 +786,32 @@ test('decode=true 时读 decodeContent，不是 content', async () => {
   });
   assert.equal(result.lyric, '[00:12.50]運命');
   assert.equal(result.wordByWord, '[00:12.500]<00:12.500>運<00:12.800>命');
+});
+
+test('KRC magic 不对时静默退回行级歌词', async () => {
+  const config = loadPlugin(bundledConcept, 'kugou-concept.js');
+  const ctx = createMockCtx({
+    routes: {
+      'GET https://lyrics.kugou.com/search': () => ({
+        status: 200,
+        body: { candidates: [{ id: 1, accesskey: 'key' }] },
+      }),
+      'GET https://lyrics.kugou.com/download': (req) => ({
+        status: 200,
+        body: {
+          // 不是 krc1 开头：格式变了，不该继续猜，直接降级
+          content:
+            req.params?.fmt === 'krc'
+              ? Buffer.from('garbage-not-krc', 'utf8').toString('base64')
+              : Buffer.from('[00:12.50]行级', 'utf8').toString('base64'),
+        },
+      }),
+    },
+  });
+
+  const result = await config.getLyric(ctx, {
+    track: { id: 'hash', title: 'x', artists: [] },
+  });
+  assert.equal(result.lyric, '[00:12.50]行级');
+  assert.equal(result.wordByWord, undefined);
 });

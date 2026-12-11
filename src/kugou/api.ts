@@ -1610,13 +1610,13 @@ async function searchLyricCandidate(
 /**
  * 下载指定格式的歌词明文。
  *
- * `decode=true` 让服务端直接返回解密后的明文：KRC 是 zlib 压缩 + 异或加密的
- * 二进制，客户端自己解需要 zlib 能力，而 PM 的 ctx 没有暴露它。服务端解码
- * 走的是酷狗官方客户端的同一套逻辑，结果一致且不需要新增宿主能力。
+ * **酷狗服务端不理会 `decode` 参数**——实测 `decode=true`、`decode=1`、
+ * 带不带 `charset` 都一样，`content` 始终是 base64 密文，也没有
+ * `decodeContent` 字段（那是别的上游服务端的扩展）。所以必须客户端解密：
  *
- * **解码后的明文在 `decodeContent` 字段里，不是 `content`**。`content` 在
- * `decode=true` 时依然可能是 base64 密文——按 `content` 取值会拿到乱码，
- * 表现为「有歌词但逐字是空的」。字段优先级与 md3Music / EchoMusic 一致。
+ *   base64 → 跳过 4 字节 magic `krc1` → 异或固定密钥 → zlib 解压 → UTF-8
+ *
+ * LRC 的 `content` 是明文 base64（解一次即得文本），KRC 是二进制。
  */
 async function downloadLyric(
   ctx: PluginCtx,
@@ -1636,17 +1636,52 @@ async function downloadLyric(
     headers: { 'User-Agent': WEB_UA },
   })).data;
 
-  // decode=true 的明文优先；上游不同版本用过这几个字段名。
-  const decoded =
-    response?.decodeContent ?? response?.decoded_content ?? response?.krcContent;
-  if (typeof decoded === 'string' && decoded.trim()) return decoded;
-
-  // 没有 decodeContent 时退回 content，并自行判断是明文还是 base64。
   if (typeof response?.content !== 'string' || !response.content) return '';
+
+  if (fmt === 'krc') {
+    return decodeKrc(ctx, response.content);
+  }
+
+  // LRC：明文 base64，解一次即可。若上游已给明文（含方括号），直接用。
   const content = response.content;
-  // 明文一定含方括号（行时间戳或 KRC 元数据头）；base64 不含。
   if (content.includes('[') && content.includes(']')) return content;
   return base64DecodeUtf8(content);
+}
+
+/** KRC 固定异或密钥（酷狗客户端内置，公开算法）。 */
+const KRC_KEY = [
+  0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47,
+  0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69,
+];
+
+/**
+ * 解密 KRC：base64 → 去 4 字节 `krc1` magic → 异或 → zlib 解压 → UTF-8。
+ *
+ * 任何一步失败都返回空串，调用方据此退回行级歌词——逐字是增强，
+ * 不该让整首歌没歌词。
+ */
+function decodeKrc(ctx: PluginCtx, content: string): string {
+  try {
+    // 明文（未加密）直接返回：某些上游会预解密。
+    if (content.includes('[') && content.includes(']')) return content;
+
+    const raw = ctx.crypto.b64ToBytes(content);
+    if (raw.length <= 4) return '';
+
+    // 校验 magic：不是 `krc1` 说明格式变了，别再往下猜。
+    const magic = String.fromCharCode(raw[0], raw[1], raw[2], raw[3]);
+    if (magic !== 'krc1') return '';
+
+    const body = new Array(raw.length - 4);
+    for (let i = 4; i < raw.length; i += 1) {
+      body[i - 4] = raw[i] ^ KRC_KEY[(i - 4) % KRC_KEY.length];
+    }
+    // 解压：body 是字节数组，转 base64 交给宿主原生桥。
+    const inflated = ctx.zlib.inflate(ctx.crypto.bytesToB64(body));
+    return ctx.zlib.b64ToUtf8(inflated);
+  } catch {
+    return '';
+  }
 }
 
 export async function getLyric(

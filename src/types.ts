@@ -344,6 +344,26 @@ export type PluginCtx = {
     aesDecrypt(dataB64: string, key: string, iv: string, mode?: string): string;
     rsaEncrypt(text: string, pem: string): string;
     rsaEncryptHex(text: string, pem: string): string;
+    /** base64 → 字节数组。处理二进制格式（如加密的歌词文件）时用。 */
+    b64ToBytes(dataB64: string): number[];
+    /** 字节数组 → base64。 */
+    bytesToB64(bytes: number[] | Uint8Array): string;
+  };
+  /**
+   * 压缩/解压。入参与返回值都是 base64 字符串。
+   *
+   * 用于解密「异或 + zlib」这类二进制格式——例如酷狗 KRC 歌词。
+   * 宿主用原生 zlib 实现，不受 QuickJS 性能限制。
+   */
+  zlib: {
+    /** 解压 base64 数据，自动识别 gzip 与 zlib 头。 */
+    inflate(dataB64: string): string;
+    /** 压缩 base64 数据。 */
+    deflate(dataB64: string): string;
+    /** base64 → UTF-8 文本。 */
+    b64ToUtf8(dataB64: string): string;
+    /** UTF-8 文本 → base64。 */
+    utf8ToB64(text: string): string;
   };
   log: {
     info(...args: unknown[]): void;

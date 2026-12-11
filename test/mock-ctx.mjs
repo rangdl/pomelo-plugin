@@ -8,6 +8,10 @@
 // - 对象 body 默认转 JSON，`opts.form` 时转 x-www-form-urlencoded；
 // - `crypto.md5/sha1` 用 Node 实现，加密类简单抛错（单测里通常不需要真加密）。
 import { createHash } from 'node:crypto';
+import {
+  deflateSync as zlibDeflateSync,
+  inflateSync as zlibInflateSync,
+} from 'node:zlib';
 
 export function createMockCtx({
   settings = {},
@@ -159,6 +163,15 @@ export function createMockCtx({
       rsaEncryptHex() {
         throw new Error('mock-ctx 未实现 rsaEncryptHex，请在用例里替换 ctx.crypto');
       },
+      b64ToBytes: (dataB64) => Array.from(Buffer.from(String(dataB64), 'base64')),
+      bytesToB64: (bytes) => Buffer.from(bytes).toString('base64'),
+    },
+    // 与宿主同语义：入参/返回值都是 base64，用 Node 的 zlib 实现。
+    zlib: {
+      inflate: (dataB64) => zlibInflateSync(Buffer.from(String(dataB64), 'base64')).toString('base64'),
+      deflate: (dataB64) => zlibDeflateSync(Buffer.from(String(dataB64), 'base64')).toString('base64'),
+      b64ToUtf8: (dataB64) => Buffer.from(String(dataB64), 'base64').toString('utf8'),
+      utf8ToB64: (text) => Buffer.from(String(text), 'utf8').toString('base64'),
     },
     cache: {
       get: (key) => {
