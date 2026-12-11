@@ -85,14 +85,6 @@ export type PluginLyric = {
   translation?: string;
   romanization?: string;
   wordByWord?: string;
-  /**
-   * 逐字歌词的**兼容副本**：增强 LRC 格式，供尚不认识平台原始格式的
-   * 老宿主使用。新宿主优先读 `wordByWord`，不会用到这个字段。
-   *
-   * 只在「插件能更新、App 不一定更新」时才需要提供。两种格式都给时
-   * 宿主按 `wordByWord` 优先。
-   */
-  wordByWordLrc?: string;
 };
 
 /**

@@ -487,8 +487,7 @@ YRC     : [12500,4200](12500,300,0)運(12800,400,0)命
 **插件侧的职责只有「取 + 解密」**：网易云 YRC 走 eapi 加密接口、酷狗 KRC 是
 zlib + 异或的二进制，解密后把明文原样放进 `wordByWord`。参考
 `src/netease/api.ts` 的 `fetchYrc` 与 `src/kugou/api.ts` 的 `decodeKrc`——
-两者都只解密，不转格式。参考 `src/netease/api.ts` 的 `yrcToEnhancedLrc` 与 `src/kugou/api.ts`
-的 `krcToEnhancedLrc`。
+两者都只解密，**没有任何格式转换代码**。
 
 #### 6.4.1 歌词版本搜索（`search` 的 `type: 'lyric'`）
 

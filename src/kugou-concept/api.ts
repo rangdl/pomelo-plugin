@@ -2028,9 +2028,7 @@ async function fetchLyricForCandidate(
     lyric: lrc,
     translation: lang.translation || undefined,
     romanization: lang.romanization || undefined,
-    // 新宿主导 `wordByWord`（优先），老宿主导 `wordByWordLrc`。
     wordByWord: wordByWord || undefined,
-    wordByWordLrc: krc ? krcToEnhancedLrc(krc) || undefined : undefined,
   };
 }
 
@@ -2054,8 +2052,6 @@ export async function getLyric(
 
 /** KRC 明文里的行时间戳：`[start_ms,duration_ms]`。 */
 const KRC_LINE_RE = /^\[(\d+),(\d+)\](.*)$/;
-/** KRC 明文里的字标签：`<offset,duration>` 或 `<offset,duration,prop>`。 */
-const KRC_WORD_RE = /<(-?\d+),(-?\d+)(?:,-?\d+)?>/g;
 
 function msToLrcTime(ms: number): string {
   return `[${msToWordTime(ms)}]`;
@@ -2069,62 +2065,6 @@ function msToWordTime(ms: number): string {
   return `${m}:${s}.${millis}`;
 }
 
-/**
- * 把 KRC 明文转成增强 LRC，**仅用于兼容老宿主**。
- *
- * 新宿主直接解析 `wordByWord` 里的 KRC 明文，不走这里。老宿主只认增强 LRC，
- * 插件同时给 `wordByWordLrc` 让它们仍能看到逐字歌词。
- *
- * KRC：`[12500,4200]<0,300,0>運<300,400,0>命`
- * 增强 LRC：`[00:12.500]<00:12.500,300>運<00:12.800,400>命`
- *
- * 字标签里的 offset 是**相对行首**的偏移，必须加上行 start 才是绝对时间。
- * 时长原样带上——老宿主即使解析出时长也会忽略，但新宿主万一读的是这条
- * 降级路径（`wordByWord` 为空时），也不至于丢字段。
- */
-export function krcToEnhancedLrc(krc: string): string {
-  if (!krc) return '';
-  const out: string[] = [];
-  for (const rawLine of krc.split(/\r?\n/)) {
-    // 酷狗返回的 KRC 明文首行带 UTF-8 BOM，而 JS 的 trim() 不剥 U+FEFF
-    // （它不是空白字符）。不显式去掉的话首行会匹配不上行时间戳。
-    const line = rawLine.replace(/^\uFEFF/, '').trim();
-    if (!line) continue;
-    const m = KRC_LINE_RE.exec(line);
-    if (!m) continue; // 元数据行（[id:] / [ar:] 等）
-    const lineStart = Number(m[1]);
-    if (!Number.isFinite(lineStart)) continue;
-    const rest = m[3] ?? '';
-
-    // 每个字标签的起点 → 文本（到下一个标签前为止）。
-    const tags = Array.from(rest.matchAll(KRC_WORD_RE));
-    if (tags.length === 0) {
-      const plain = rest.trim();
-      if (plain) out.push(`${msToLrcTime(lineStart)}${plain}`);
-      continue;
-    }
-
-    let row = '';
-    for (let i = 0; i < tags.length; i += 1) {
-      const tag = tags[i];
-      const offset = Number(tag[1]);
-      const duration = Number(tag[2]);
-      const start = tag.index + tag[0].length;
-      const end = i + 1 < tags.length ? tags[i + 1].index : rest.length;
-      const text = rest.substring(start, end);
-      if (!text) continue;
-      const abs = lineStart + (Number.isFinite(offset) ? offset : 0);
-      // 行首只写一次行级时间戳，行内每个字写 `<绝对时间[,时长]>`。
-      const tagText =
-        Number.isFinite(duration) && duration > 0
-          ? `<${msToWordTime(abs)},${Math.round(duration)}>`
-          : `<${msToWordTime(abs)}>`;
-      row += `${row ? '' : msToLrcTime(lineStart)}${tagText}${text}`;
-    }
-    if (row) out.push(row);
-  }
-  return out.join('\n');
-}
 
 
 /**

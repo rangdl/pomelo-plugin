@@ -1090,38 +1090,3 @@ test('hash 查不到候选时退回关键词再查一次', async () => {
 
 
 
-test('同时给出 KRC 原文与增强 LRC 兼容副本', async () => {
-  const config = loadPlugin();
-  // 新宿主导 wordByWord（自动识别 KRC）；老宿主只认增强 LRC，靠
-  // wordByWordLrc 拿到降级结果。两条路都要有，否则「插件更新了但 App
-  // 没更新」的用户会直接没有逐字歌词。
-  const krc = '[62220,1530]<0,551,0>夢<551,368,0>な';
-  const ctx = createMockCtx({
-    routes: {
-      'GET https://lyrics.kugou.com/search': () => ({
-        status: 200,
-        body: { candidates: [{ id: 1, accesskey: 'key' }] },
-      }),
-      'GET https://lyrics.kugou.com/download': (req) => ({
-        status: 200,
-        body: {
-          content:
-            req.params?.fmt === 'krc'
-              ? encryptKrc(krc)
-              : Buffer.from('[01:02.22]夢な', 'utf8').toString('base64'),
-        },
-      }),
-    },
-  });
-
-  const result = await config.getLyric(ctx, {
-    track: { id: 'hash', title: 'x', artists: [] },
-  });
-
-  assert.equal(result.wordByWord, krc, '新宿主用：原始 KRC 明文');
-  assert.equal(
-    result.wordByWordLrc,
-    '[01:02.220]<01:02.220,551>夢<01:02.771,368>な',
-    '老宿主用：转换后的增强 LRC，且带真实时长',
-  );
-});
