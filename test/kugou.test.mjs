@@ -864,3 +864,229 @@ test('[language:] 按 type 区分翻译与音译，不是 language', async () =>
     '音译必须来自 type=0',
   );
 });
+
+// ---------- 歌词搜索与选择（search type=lyric / getLyric candidate） ----------
+
+test('search type=lyric 返回宿主可用的歌词候选', async () => {
+  const config = loadPlugin();
+  // 字段取自真实接口（酷狗 /search 的 candidates[]）。
+  const raw = [
+    {
+      id: '34988004',
+      accesskey: 'KEY-A',
+      song: '晴天',
+      singer: '周杰伦',
+      duration: 269000,
+      score: 60,
+      language: '',
+      product_from: '第三方歌词',
+      contenttype: 0,
+      content_format: 1,
+    },
+    {
+      id: '382052084',
+      accesskey: 'KEY-B',
+      song: '晴天',
+      singer: '周杰伦',
+      duration: 269635,
+      score: 50,
+      language: '国语',
+      product_from: '官方推荐歌词',
+      contenttype: 0,
+      content_format: 2,
+    },
+  ];
+  const ctx = createMockCtx({
+    routes: {
+      'GET https://lyrics.kugou.com/search': () => ({
+        status: 200,
+        body: { candidates: raw },
+      }),
+    },
+  });
+
+  const page = await config.search(ctx, {
+    query: '周杰伦 - 晴天',
+    page: 1,
+    type: 'lyric',
+  });
+
+  assert.equal(page.items.length, 2);
+  assert.equal(page.hasMore, false, '歌词候选不分页');
+
+  const [first, second] = page.items;
+  assert.equal(first.id, '34988004');
+  assert.equal(first.title, '晴天');
+  assert.deepEqual(first.artists, ['周杰伦']);
+  assert.equal(first.duration, 269, '毫秒要转成秒');
+  assert.equal(first.score, 60);
+  assert.equal(
+    first.extra.accesskey,
+    'KEY-A',
+    'accesskey 必须放进 extra 供 getLyric 回传',
+  );
+
+  // content_format=2 才是 KRC（带逐字）；1 是普通 LRC。
+  assert.ok(!first.tags.includes('逐字'), 'content_format=1 不该标逐字');
+  assert.ok(second.tags.includes('逐字'), 'content_format=2 应标逐字');
+  assert.ok(second.tags.includes('官方推荐歌词'));
+  assert.ok(second.tags.includes('国语'));
+});
+
+test('歌词候选缺 accesskey 时被丢弃（取了也拿不到词）', async () => {
+  const config = loadPlugin();
+  const ctx = createMockCtx({
+    routes: {
+      'GET https://lyrics.kugou.com/search': () => ({
+        status: 200,
+        body: {
+          candidates: [
+            { id: '1', accesskey: 'KEY', song: '有 key' },
+            { id: '2', song: '没有 key' },
+            { accesskey: 'KEY3', song: '没有 id' },
+          ],
+        },
+      }),
+    },
+  });
+
+  const page = await config.search(ctx, {
+    query: 'x - y',
+    page: 1,
+    type: 'lyric',
+  });
+  assert.equal(page.items.length, 1);
+  assert.equal(page.items[0].id, '1');
+});
+
+test('getLyric 带 candidate 时按该候选取词，不再重新匹配', async () => {
+  const config = loadPlugin();
+  const krc = '[1000,1000]<0,500,0>选<500,500,0>中';
+  const seen = [];
+  const ctx = createMockCtx({
+    routes: {
+      // 若走自动匹配会先打 search；这里让它返回一个不同的候选，
+      // 用于证明「带 candidate 时没有重新匹配」。
+      'GET https://lyrics.kugou.com/search': () => {
+        seen.push('search');
+        return { status: 200, body: { candidates: [{ id: 'auto', accesskey: 'AUTO' }] } };
+      },
+      'GET https://lyrics.kugou.com/download': (req) => {
+        seen.push(`download:${req.params?.id}:${req.params?.accesskey}`);
+        return {
+          status: 200,
+          body: {
+            content:
+              req.params?.fmt === 'krc'
+                ? encryptKrc(krc)
+                : Buffer.from('[00:01.00]选中', 'utf8').toString('base64'),
+          },
+        };
+      },
+    },
+  });
+
+  const result = await config.getLyric(ctx, {
+    track: { id: 'hash', title: 'x', artists: [] },
+    candidate: { id: 'picked', extra: { accesskey: 'KEY-PICKED' } },
+  });
+
+  assert.equal(result.lyric, '[00:01.00]选中');
+  assert.equal(result.wordByWord, '[00:01.000]<00:01.000>选<00:01.500>中');
+  assert.ok(!seen.includes('search'), '指定候选时不该再调歌词搜索接口');
+  assert.ok(
+    seen.some((s) => s === 'download:picked:KEY-PICKED'),
+    '应使用候选自带的 id + accesskey 取词',
+  );
+});
+
+test('getLyric 的 candidate 缺 accesskey 时返回空串，不静默改走自动匹配', async () => {
+  const config = loadPlugin();
+  let searched = false;
+  const ctx = createMockCtx({
+    routes: {
+      'GET https://lyrics.kugou.com/search': () => {
+        searched = true;
+        return { status: 200, body: { candidates: [{ id: 'auto', accesskey: 'AUTO' }] } };
+      },
+      'GET https://lyrics.kugou.com/download': () => ({
+        status: 200,
+        body: { content: Buffer.from('[00:01.00]x', 'utf8').toString('base64') },
+      }),
+    },
+  });
+
+  const result = await config.getLyric(ctx, {
+    track: { id: 'hash', title: 'x', artists: [] },
+    candidate: { id: 'broken' },
+  });
+
+  assert.equal(result, '');
+  assert.equal(searched, false, '用户选了却没 key：应报空，而不是偷偷换一版');
+});
+
+test('自动匹配按 duration 传毫秒，且优先用 hash', async () => {
+  const config = loadPlugin();
+  const urls = [];
+  const ctx = createMockCtx({
+    routes: {
+      'GET https://lyrics.kugou.com/search': (req) => {
+        urls.push(req.__record.url);
+        return { status: 200, body: { candidates: [{ id: '1', accesskey: 'K' }] } };
+      },
+      'GET https://lyrics.kugou.com/download': () => ({
+        status: 200,
+        body: { content: Buffer.from('[00:01.00]x', 'utf8').toString('base64') },
+      }),
+    },
+  });
+
+  await config.getLyric(ctx, {
+    track: {
+      id: 'HASH123',
+      title: '晴天',
+      artists: ['周杰伦'],
+      duration: 269,
+      extra: { hash: 'HASH123' },
+    },
+  });
+
+  const url = urls[0];
+  assert.ok(url.includes('hash=hash123'), 'hash 要小写并带上');
+  assert.ok(url.includes('duration=269000'), 'duration 必须传毫秒');
+  assert.ok(url.includes('man=yes'));
+  // 关键词是「歌手 - 歌名」，与 EchoMusic 一致。
+  assert.ok(
+    decodeURIComponent(url).includes('keyword=周杰伦 - 晴天'),
+    '关键词格式应为「歌手 - 歌名」',
+  );
+});
+
+test('hash 查不到候选时退回关键词再查一次', async () => {
+  const config = loadPlugin();
+  const urls = [];
+  const ctx = createMockCtx({
+    routes: {
+      'GET https://lyrics.kugou.com/search': (req) => {
+        urls.push(req.__record.url);
+        // 第一次（带 hash）返回空，第二次（关键词）给候选。
+        const hasHash = req.__record.url.includes('hash=');
+        return {
+          status: 200,
+          body: { candidates: hasHash ? [] : [{ id: 'kw', accesskey: 'K' }] },
+        };
+      },
+      'GET https://lyrics.kugou.com/download': () => ({
+        status: 200,
+        body: { content: Buffer.from('[00:01.00]关键词命中', 'utf8').toString('base64') },
+      }),
+    },
+  });
+
+  const result = await config.getLyric(ctx, {
+    track: { id: 'H', title: '歌', artists: ['手'], extra: { hash: 'H' } },
+  });
+
+  assert.equal(result.lyric, '[00:01.00]关键词命中');
+  assert.ok(urls.length >= 2, 'hash 失败后应再用关键词查一次');
+});

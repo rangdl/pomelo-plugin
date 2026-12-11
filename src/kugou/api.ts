@@ -7,6 +7,7 @@ import type {
   Artist,
   Comment,
   LoginResult,
+  LyricCandidate,
   MediaSource,
   Page,
   PluginCtx,
@@ -375,7 +376,7 @@ function findTrackArray(node: any, depth = 0): any[] {
 export async function search(
   ctx: PluginCtx,
   params: { query: string; page: number; type: SearchType },
-): Promise<Page<Track | Sheet | Artist | Album>> {
+): Promise<Page<Track | Sheet | Artist | Album | LyricCandidate>> {
   const page = Math.max(1, toNumber(params.page) || 1);
   const query = toText(params.query).trim();
   if (!query) return { items: [], hasMore: false };
@@ -387,9 +388,38 @@ export async function search(
       return searchAlbums(ctx, query, page);
     case 'sheet':
       return searchSheets(ctx, query, page);
+    case 'lyric':
+      return searchLyricCandidates(ctx, query);
     default:
       return searchMusic(ctx, query, page);
   }
+}
+
+/**
+ * 按关键词搜歌词版本（`type: 'lyric'`）。
+ *
+ * 不分页：酷狗一次最多给十来条候选，翻页没有意义，宿主也一次取完。
+ *
+ * 关键词约定是 `歌手 - 歌名`，这里原样透传——用户可能只填歌名，
+ * 由酷狗自己模糊匹配。
+ *
+ * `duration` 拿不到（关键词搜索时宿主只有曲目时长，不一定等于候选时长），
+ * 所以不传；排序交给服务端的 score。
+ */
+async function searchLyricCandidates(
+  ctx: PluginCtx,
+  keyword: string,
+): Promise<Page<LyricCandidate>> {
+  const raw = await fetchLyricCandidates(ctx, { keyword, man: 'yes' });
+  const items: LyricCandidate[] = [];
+  for (const item of raw) {
+    const candidate = toLyricCandidate(item);
+    if (candidate) items.push(candidate);
+  }
+  // 按 score 降序：接口本身基本有序，但「智能推荐」要按分数挑首条，
+  // 不依赖服务端顺序更稳妥。
+  items.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+  return { items, hasMore: false };
 }
 
 async function searchMusic(ctx: PluginCtx, query: string, page: number): Promise<Page<Track>> {
@@ -1576,36 +1606,172 @@ export async function getMediaSource(
 /** 歌词搜索得到的候选（酷狗的 LRC 与 KRC 共用同一个 id/accesskey）。 */
 type KugouLyricCandidate = { id: string; accesskey: string };
 
-async function searchLyricCandidate(
+/** 酷狗 `/search` 接口返回的原始候选（只列本插件用到的字段）。 */
+type KugouRawCandidate = {
+  id?: unknown;
+  accesskey?: unknown;
+  song?: unknown;
+  singer?: unknown;
+  duration?: unknown;
+  score?: unknown;
+  language?: unknown;
+  product_from?: unknown;
+  contenttype?: unknown;
+  content_format?: unknown;
+  krctype?: unknown;
+};
+
+/**
+ * 调酷狗的歌词搜索接口。
+ *
+ * `hash` 与 `keyword` 二选一：带 hash 是「按曲目精确匹配」，只带 keyword 是
+ * 「按歌名歌手找」。两者都带时服务端优先用 hash。
+ *
+ * `man` 决定返回几条：
+ * - `'yes'` 返回候选列表（选择歌词弹窗用）；
+ * - `'no'` 只返回**最佳匹配**一条，用于标记「智能推荐」。
+ *
+ * **`duration` 必须传毫秒**：实测传对时长后服务端按接近度排序
+ * （diff 0.0s → 0.6s → 3.9s）；不传则按别的规则排，第一首可能是
+ * 同名的翻唱或片段（实测「晴天」首条只有 116 秒）。
+ */
+async function fetchLyricCandidates(
   ctx: PluginCtx,
-  track: Track,
-): Promise<KugouLyricCandidate | null> {
-  const extra = (track.extra ?? {}) as AnyRecord;
-  const hash = toText(extra.hash || track.id).toLowerCase();
-  const keyword = `${track.title} - ${(track.artists || []).join(',')}`;
-  const duration = Math.round((track.duration ?? 0) * 1000);
+  options: {
+    hash?: string;
+    keyword?: string;
+    durationMs?: number;
+    man: 'yes' | 'no';
+  },
+): Promise<KugouRawCandidate[]> {
+  const params: AnyRecord = {
+    ver: 1,
+    man: options.man,
+    client: 'pc',
+    // fmt 只影响搜索结果的格式提示；下载时再按需要选 lrc / krc。
+    fmt: 'lrc',
+    charset: 'utf8',
+  };
+  if (options.hash) params.hash = options.hash;
+  if (options.keyword) params.keyword = options.keyword;
+  if (options.durationMs && options.durationMs > 0) {
+    params.duration = Math.round(options.durationMs);
+  }
 
   const searchResponse = (await ctx.http.get('https://lyrics.kugou.com/search', {
-    params: {
-      ver: 1,
-      man: 'yes',
-      client: 'pc',
-      hash,
-      keyword,
-      duration,
-      // fmt 只影响搜索结果的格式提示；下载时再按需要选 lrc / krc。
-      fmt: 'lrc',
-      charset: 'utf8',
-    },
+    params,
     headers: { 'User-Agent': WEB_UA, Referer: 'https://www.kugou.com/' },
   })).data;
 
-  const candidates = Array.isArray(searchResponse?.candidates) ? searchResponse.candidates : [];
-  if (candidates.length === 0) return null;
+  return Array.isArray(searchResponse?.candidates) ? searchResponse.candidates : [];
+}
+
+/** 曲目的搜索关键词：`歌手 - 歌名`（与 EchoMusic 一致）。 */
+function lyricKeywordOf(track: Track): string {
+  const artist = (track.artists || []).filter(Boolean).join(',');
+  return artist ? `${artist} - ${track.title}` : track.title;
+}
+
+/** 曲目时长（毫秒）；未知返回 undefined。 */
+function lyricDurationOf(track: Track): number | undefined {
+  const seconds = track.duration;
+  return typeof seconds === 'number' && seconds > 0
+    ? Math.round(seconds * 1000)
+    : undefined;
+}
+
+/** 曲目的酷狗 hash（歌词接口按它做精确匹配）。 */
+function lyricHashOf(track: Track): string {
+  const extra = (track.extra ?? {}) as AnyRecord;
+  return toText(extra.hash || track.id).toLowerCase();
+}
+
+/**
+ * 自动匹配用的候选：先按 hash 精确查，查不到再退回关键词。
+ *
+ * 与 EchoMusic 的顺序一致。hash 命中的是「这首歌本身的歌词」，
+ * 关键词命中可能是同名不同版本，所以 hash 优先。
+ */
+async function autoMatchLyricCandidate(
+  ctx: PluginCtx,
+  track: Track,
+): Promise<KugouLyricCandidate | null> {
+  const hash = lyricHashOf(track);
+  const keyword = lyricKeywordOf(track);
+  const durationMs = lyricDurationOf(track);
+
+  // 有 hash 时先精确匹配；没有 hash 直接用关键词。
+  const raw = hash
+    ? await fetchLyricCandidates(ctx, { hash, keyword, durationMs, man: 'yes' })
+    : await fetchLyricCandidates(ctx, { keyword, durationMs, man: 'yes' });
+
+  const candidates =
+    raw.length > 0
+      ? raw
+      : await fetchLyricCandidates(ctx, { keyword, durationMs, man: 'yes' });
+
   const first = candidates[0];
   const id = toText(first?.id);
-  const accesskey = toText(first?.accesskey);
-  return id ? { id, accesskey } : null;
+  if (!id) return null;
+  return { id, accesskey: toText(first?.accesskey) };
+}
+
+/**
+ * 把酷狗候选转成宿主契约的 [LyricCandidate]。
+ *
+ * 只放宿主会读的字段，其余（accesskey 等）进 `extra` 原样回传。
+ *
+ * **标签按实测判断，不按 `krctype`**：酷狗这个接口的 `krctype` 实测恒为 2，
+ * 但所有候选都能取到带字标签的 KRC（EchoMusic 用 `krctype === 1` 判「逐字」，
+ * 在这个接口上永远不成立）。真正能区分的是 `content_format`：
+ * `2` = KRC（带逐字与翻译/音译），`1` = 普通 LRC。
+ */
+function toLyricCandidate(raw: KugouRawCandidate): LyricCandidate | null {
+  const id = toText(raw?.id);
+  if (!id) return null;
+  const accesskey = toText(raw?.accesskey);
+  // 宿主按 id 记住用户的选择，但取词必须有 accesskey；缺一个这条就没法用。
+  if (!accesskey) return null;
+
+  const title = toText(raw?.song);
+  const singer = toText(raw?.singer);
+  const durationMs = toNumber(raw?.duration);
+  const score = toNumber(raw?.score);
+  const language = toText(raw?.language);
+  const productFrom = toText(raw?.product_from);
+  const contentFormat = toNumber(raw?.content_format);
+  const contentType = toNumber(raw?.contenttype);
+
+  const tags: string[] = [];
+  if (productFrom) tags.push(productFrom);
+  if (contentFormat === 2) tags.push('逐字');
+  if (language) tags.push(language);
+  // contenttype === 2 表示纯文本、没有时间轴，选了也不能滚动。
+  if (contentType === 2) tags.push('无时间轴');
+
+  return {
+    id,
+    title: title || undefined,
+    artists: singer ? [singer] : undefined,
+    duration: durationMs && durationMs > 0 ? durationMs / 1000 : undefined,
+    score: score !== undefined ? score : undefined,
+    tags,
+    // accesskey 跨请求会变，所以每次搜索都要重新拿，不能缓存候选对象。
+    extra: { accesskey },
+  };
+}
+
+/** 按候选 id + accesskey 还原成取词用的结构。 */
+function candidateFromExtra(
+  candidate: LyricCandidate | undefined,
+): KugouLyricCandidate | null {
+  if (!candidate) return null;
+  const id = toText(candidate.id);
+  if (!id) return null;
+  const extra = (candidate.extra ?? {}) as AnyRecord;
+  const accesskey = toText(extra.accesskey);
+  if (!accesskey) return null;
+  return { id, accesskey };
 }
 
 /**
@@ -1685,15 +1851,16 @@ function decodeKrc(ctx: PluginCtx, content: string): string {
   }
 }
 
-export async function getLyric(
+/**
+ * 取一份歌词：行级 LRC 兜底 + KRC 逐字增强。
+ *
+ * 两个请求并发发：KRC 失败不影响 LRC——用户至少要能看到行级歌词，
+ * 逐字只是锦上添花。
+ */
+async function fetchLyricForCandidate(
   ctx: PluginCtx,
-  params: { track: Track },
-): Promise<string | PluginLyric> {
-  const candidate = await searchLyricCandidate(ctx, params.track);
-  if (!candidate) return '';
-
-  // 先取行级 LRC 作兜底，再取 KRC 作逐字增强。KRC 失败不影响 LRC：
-  // 用户至少要能看到行级歌词，逐字只是锦上添花。
+  candidate: KugouLyricCandidate,
+): Promise<PluginLyric | string> {
   const [lrc, krc] = await Promise.all([
     downloadLyric(ctx, candidate, 'lrc').catch(() => ''),
     downloadLyric(ctx, candidate, 'krc').catch(() => ''),
@@ -1712,6 +1879,24 @@ export async function getLyric(
     romanization: lang.romanization || undefined,
     wordByWord: wordByWord || undefined,
   };
+}
+
+export async function getLyric(
+  ctx: PluginCtx,
+  params: { track: Track; candidate?: LyricCandidate },
+): Promise<string | PluginLyric> {
+  // 用户在选择歌词弹窗里指定了版本：直接取它，不再重新匹配。
+  // 指定了却取不到时返回空串，由宿主提示「这个来源没歌词」——
+  // 静默换回自动匹配会让用户以为选择没生效。
+  const picked = candidateFromExtra(params.candidate);
+  if (params.candidate) {
+    if (!picked) return '';
+    return fetchLyricForCandidate(ctx, picked);
+  }
+
+  const candidate = await autoMatchLyricCandidate(ctx, params.track);
+  if (!candidate) return '';
+  return fetchLyricForCandidate(ctx, candidate);
 }
 
 /** KRC 明文里的行时间戳：`[start_ms,duration_ms]`。 */

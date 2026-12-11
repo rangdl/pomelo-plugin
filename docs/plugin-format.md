@@ -253,9 +253,9 @@ ctx = {
 
 | 方法 | params | 返回 |
 |---|---|---|
-| `search` | `{ query, page, type }` | `Page<Track \| Sheet \| Artist \| Album>`，按 `type` |
+| `search` | `{ query, page, type }` | `Page<Track \| Sheet \| Artist \| Album \| LyricCandidate>`，按 `type`（`lyric` 见 6.4） |
 | `getMediaSource` | `{ track, quality }` | `{ url, headers?, quality? } \| null` |
-| `getLyric` | `{ track }` | `string \| { lyric, translation?, wordByWord? }`（LRC 文本，见 6.2） |
+| `getLyric` | `{ track, candidate? }` | `string \| PluginLyric`（LRC 文本，见 6.4） |
 | `getMusicInfo` | `{ track }` | `Track` |
 | `getMusicComments` | `{ track, page, sort }` | `Page<Comment>` |
 | `getTopLists` | `{}` | `TopList[] \| TopListGroup[]` |
@@ -465,6 +465,59 @@ type PluginLyric = {
 酷狗 KRC（`<offset,dur,prop>` 相对行首）都不能直接给宿主，插件负责转成上面的
 增强 LRC。参考 `src/netease/api.ts` 的 `yrcToEnhancedLrc` 与 `src/kugou/api.ts`
 的 `krcToEnhancedLrc`。
+
+#### 6.4.1 歌词版本搜索（`search` 的 `type: 'lyric'`）
+
+播放页的「选择歌词」弹窗让用户手动挑歌词版本。它复用了现有的 `search` 方法，
+**没有新增方法名**：
+
+```ts
+// 搜歌词版本：query 约定为「歌手 - 歌名」，返回候选列表
+search({ query: '周杰伦 - 晴天', page: 1, type: 'lyric' })
+  → Page<LyricCandidate>
+
+// 取某一版：candidate 原样回传 search 返回的候选
+getLyric({ track, candidate: { id, extra } })
+  → string | PluginLyric
+```
+
+```ts
+type LyricCandidate = {
+  id: string;                      // 必填；宿主按它记住用户选了哪一版
+  title?: string;                  // 候选自己的歌名
+  artists?: string[];              // 候选的歌手
+  duration?: number;               // 秒；与曲目差超过 5 秒会提示「可能不同步」
+  score?: number;                  // 0-100，宿主按 20 分一星换算
+  tags?: string[];                 // 自报标签，约定值见下
+  extra?: Record<string, unknown>; // 插件私域数据，宿主原样回传给 getLyric
+};
+```
+
+要点：
+
+1. **`id` 必须稳定**。用户的选中按 `id` 记住，不是按整个候选对象——
+   插件私域数据（酷狗的 accesskey）在两次搜索之间会变，按对象记会导致
+   「刚选的又跳回默认」。
+2. **`extra` 由插件自己定义**，宿主不解读。取词需要的凭证（accesskey 之类）
+   就放这里；`getLyric({ candidate })` 会原样带回来。
+3. **不分页**。歌词候选通常只有十来条，`hasMore` 一律给 `false`。
+4. **`tags` 用中文约定值**：`逐字` / `翻译` / `音译` / `官方推荐`。
+   宿主会原样展示，不认识的标签也能显示，所以插件可以按自己的语汇补充。
+5. **不实现 `type: 'lyric'` 不影响任何东西**。没声明时宿主不会调用，
+   弹窗里只显示「按曲目自动匹配」的结果。
+
+**`getLyric({ candidate })` 的语义**：指定了候选就取那一版，**不做自动匹配、
+也不兜底**。取不到时返回空串——宿主据此提示「这个版本没取到歌词」。
+静默换一版会让用户以为自己的选择没生效。
+
+**插件侧实现参考**：`src/kugou/api.ts` 的 `searchLyricCandidates`（搜索）与
+`getLyric`（按 `candidate.extra.accesskey` 取词）。酷狗的实测要点：
+
+- 搜索接口 `/search` 的 `duration` 要传**毫秒**，传对后服务端按时长接近度排序；
+  不传会拿到同名翻唱或片段（实测「晴天」首条只有 116 秒）。
+- `man=no` 只返回最佳匹配一条，可用来标记「智能推荐」。
+- **不能按 `krctype` 判逐字**：该接口实测恒为 2，但所有候选都能取到带字标签的
+  KRC。真正能区分的是 `content_format`：`2` = KRC，`1` = 普通 LRC。
 
 ## 7. 初始化与生命周期
 

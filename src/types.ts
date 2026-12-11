@@ -84,6 +84,38 @@ export type PluginLyric = {
   wordByWord?: string;
 };
 
+/**
+ * 歌词候选：`search({ type: 'lyric' })` 返回的条目。
+ *
+ * 用户在「选择歌词」弹窗里看到的就是这个列表。宿主只读下面列出的字段，
+ * 其余一律放进 `extra` 原样回传给 `getLyric({ candidate })`——插件私域
+ * 数据（如酷狗的 accesskey）不该被宿主解读。
+ *
+ * `id` 必须稳定：同一个候选在两次搜索之间 `extra` 可能变化（酷狗的
+ * accesskey 会轮换），所以宿主按 `id` 记住用户的选择，不按整个候选对象。
+ */
+export type LyricCandidate = {
+  /** 候选标识，宿主用它记住用户选了哪一版。 */
+  id: string;
+  /** 候选自己的歌名；缺省用曲目的歌名。 */
+  title?: string;
+  /** 候选的歌手；缺省用曲目的歌手。 */
+  artists?: string[];
+  /** 时长（秒）。与曲目时长差过大时宿主会提示「可能不同步」。 */
+  duration?: number;
+  /** 推荐分 0-100，宿主按 20 分一星换算成 0~5 星。 */
+  score?: number;
+  /**
+   * 插件自报的标签，宿主原样展示。
+   *
+   * 约定值：`逐字` / `翻译` / `音译` / `官方推荐`。不认识的标签也会显示，
+   * 所以插件可以按自己的语汇补充。
+   */
+  tags?: string[];
+  /** 插件私域数据，宿主不解读，调用 `getLyric({ candidate })` 时原样回传。 */
+  extra?: Record<string, unknown>;
+};
+
 export type Source = {
   key: string;
   name: string;
@@ -134,7 +166,14 @@ export type Setting =
       description?: string;
     };
 
-export type SearchType = 'music' | 'sheet' | 'artist' | 'album';
+/**
+ * 搜索类型。
+ *
+ * `lyric` 不是「搜歌」，而是**按歌名+歌手搜歌词版本**：返回
+ * [LyricCandidate][]，供「选择歌词」弹窗使用。查询串约定为
+ * `歌手 - 歌名`（与 `getLyric` 的自动匹配一致），插件自行决定怎么用。
+ */
+export type SearchType = 'music' | 'sheet' | 'artist' | 'album' | 'lyric';
 
 // ---------- 登录能力（可选） ----------
 
@@ -226,15 +265,20 @@ export type PluginConfig = {
   settings?: Setting[];
   /** 登录方式声明；实现对应方法后宿主自动提供登录入口。 */
   login?: { description?: string; methods: LoginMethod[] };
-  search?: (ctx: PluginCtx, params: { query: string; page: number; type: SearchType }) => Promise<Page<Track | Sheet | Artist | Album>>;
+  search?: (ctx: PluginCtx, params: { query: string; page: number; type: SearchType }) => Promise<Page<Track | Sheet | Artist | Album | LyricCandidate>>;
   getMediaSource?: (
     ctx: PluginCtx,
     params: { track: Track; quality: string },
   ) => Promise<MediaSource | null>;
-  /** 歌词；返回结构见 [PluginLyric]。 */
+  /**
+   * 歌词；返回结构见 [PluginLyric]。
+   *
+   * 不传 `candidate` 时按曲目自动匹配（默认路径）；传了则取该候选，
+   * 此时 `track` 仍会给出，供插件读取时长/歌名等辅助信息。
+   */
   getLyric?: (
     ctx: PluginCtx,
-    params: { track: Track },
+    params: { track: Track; candidate?: LyricCandidate },
   ) => Promise<string | PluginLyric>;
   getMusicInfo?: (ctx: PluginCtx, params: { track: Track }) => Promise<Track>;
   getMusicComments?: (
