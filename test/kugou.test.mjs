@@ -709,3 +709,31 @@ test('KRC 为空时只返回行级歌词，不产生逐字字段', async () => {
   assert.equal(result.lyric, '[00:01.00]行级');
   assert.equal(result.wordByWord, undefined);
 });
+
+test('概念版也返回逐字歌词（KRC 转增强 LRC）', async () => {
+  const config = loadPlugin(bundledConcept, 'kugou-concept.js');
+  const krc = '[12500,4200]<0,300,0>運<300,400,0>命';
+  const ctx = createMockCtx({
+    routes: {
+      'GET https://lyrics.kugou.com/search': () => ({
+        status: 200,
+        body: { candidates: [{ id: 1, accesskey: 'key' }] },
+      }),
+      'GET https://lyrics.kugou.com/download': (req) => ({
+        status: 200,
+        body: {
+          content:
+            req.params?.fmt === 'krc'
+              ? Buffer.from(krc, 'utf8').toString('base64')
+              : Buffer.from('[00:12.50]運命', 'utf8').toString('base64'),
+        },
+      }),
+    },
+  });
+
+  const result = await config.getLyric(ctx, {
+    track: { id: 'hash', title: 'x', artists: [] },
+  });
+  assert.equal(result.lyric, '[00:12.50]運命');
+  assert.equal(result.wordByWord, '[00:12.500]<00:12.500>運<00:12.800>命');
+});

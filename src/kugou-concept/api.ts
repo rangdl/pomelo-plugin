@@ -1720,14 +1720,17 @@ export async function getMediaSource(
 
 // ---------- 歌词 ----------
 
-export async function getLyric(
+/** 歌词搜索得到的候选（酷狗的 LRC 与 KRC 共用同一个 id/accesskey）。 */
+type KugouLyricCandidate = { id: string; accesskey: string };
+
+async function searchLyricCandidate(
   ctx: PluginCtx,
-  params: { track: Track },
-): Promise<string | { lyric: string; translation?: string }> {
-  const extra = (params.track.extra ?? {}) as AnyRecord;
-  const hash = toText(extra.hash || params.track.id).toLowerCase();
-  const keyword = `${params.track.title} - ${(params.track.artists || []).join(',')}`;
-  const duration = Math.round((params.track.duration ?? 0) * 1000);
+  track: Track,
+): Promise<KugouLyricCandidate | null> {
+  const extra = (track.extra ?? {}) as AnyRecord;
+  const hash = toText(extra.hash || track.id).toLowerCase();
+  const keyword = `${track.title} - ${(track.artists || []).join(',')}`;
+  const duration = Math.round((track.duration ?? 0) * 1000);
 
   const searchResponse = (await ctx.http.get('https://lyrics.kugou.com/search', {
     params: {
@@ -1737,6 +1740,7 @@ export async function getLyric(
       hash,
       keyword,
       duration,
+      // fmt 只影响搜索结果的格式提示；下载时再按需要选 lrc / krc。
       fmt: 'lrc',
       charset: 'utf8',
     },
@@ -1744,23 +1748,180 @@ export async function getLyric(
   })).data;
 
   const candidates = Array.isArray(searchResponse?.candidates) ? searchResponse.candidates : [];
-  if (candidates.length === 0) return '';
-  const candidate = candidates[0];
+  if (candidates.length === 0) return null;
+  const first = candidates[0];
+  const id = toText(first?.id);
+  const accesskey = toText(first?.accesskey);
+  return id ? { id, accesskey } : null;
+}
 
-  const downloadResponse = (await ctx.http.get('https://lyrics.kugou.com/download', {
+/**
+ * 下载指定格式的歌词明文。
+ *
+ * `decode=true` 让服务端直接返回解密后的明文：KRC 是 zlib 压缩 + 异或加密的
+ * 二进制，客户端自己解需要 zlib 能力，而 PM 的 ctx 没有暴露它。服务端解码
+ * 走的是酷狗官方客户端的同一套逻辑，结果一致且不需要新增宿主能力。
+ */
+async function downloadLyric(
+  ctx: PluginCtx,
+  candidate: KugouLyricCandidate,
+  fmt: 'lrc' | 'krc',
+): Promise<string> {
+  const response = (await ctx.http.get('https://lyrics.kugou.com/download', {
     params: {
       ver: 1,
       client: 'pc',
       id: candidate.id,
       accesskey: candidate.accesskey,
-      fmt: 'lrc',
+      fmt,
+      decode: true,
       charset: 'utf8',
     },
     headers: { 'User-Agent': WEB_UA },
   })).data;
 
-  if (typeof downloadResponse?.content !== 'string' || !downloadResponse.content) return '';
-  return base64DecodeUtf8(downloadResponse.content);
+  if (typeof response?.content !== 'string' || !response.content) return '';
+  // decode=true 时 content 已是明文；个别情况下仍返回 base64，按是否含 LRC
+  // 行时间戳判断，避免把明文再解一次 base64 得到乱码。
+  const content = response.content;
+  if (content.includes('[') && content.includes(']')) return content;
+  return base64DecodeUtf8(content);
+}
+
+export async function getLyric(
+  ctx: PluginCtx,
+  params: { track: Track },
+): Promise<string | { lyric: string; translation?: string; wordByWord?: string }> {
+  const candidate = await searchLyricCandidate(ctx, params.track);
+  if (!candidate) return '';
+
+  // 先取行级 LRC 作兜底，再取 KRC 作逐字增强。KRC 失败不影响 LRC：
+  // 用户至少要能看到行级歌词，逐字只是锦上添花。
+  const [lrc, krc] = await Promise.all([
+    downloadLyric(ctx, candidate, 'lrc').catch(() => ''),
+    downloadLyric(ctx, candidate, 'krc').catch(() => ''),
+  ]);
+
+  if (!lrc && !krc) return '';
+
+  // KRC 明文形如 `[start,duration]<offset,duration,prop>字...`，
+  // 与宿主支持的增强 LRC（`<mm:ss.xxx>字`）不同，这里就地转换。
+  const wordByWord = krc ? krcToEnhancedLrc(krc) : '';
+  return {
+    lyric: lrc,
+    // KRC 自带翻译时优先用它（酷狗翻译只存在 KRC 的 [language:] 字段里）。
+    translation: extractKrcTranslation(krc) || undefined,
+    wordByWord: wordByWord || undefined,
+  };
+}
+
+/** KRC 明文里的行时间戳：`[start_ms,duration_ms]`。 */
+const KRC_LINE_RE = /^\[(\d+),(\d+)\](.*)$/;
+/** KRC 明文里的字标签：`<offset,duration>` 或 `<offset,duration,prop>`。 */
+const KRC_WORD_RE = /<(-?\d+),(-?\d+)(?:,-?\d+)?>/g;
+
+function msToLrcTime(ms: number): string {
+  return `[${msToWordTime(ms)}]`;
+}
+
+/** 毫秒 → `mm:ss.xxx`（不带括号），用于行内的 `<...>` 逐字标签。 */
+function msToWordTime(ms: number): string {
+  const m = Math.floor(ms / 60000).toString().padStart(2, '0');
+  const s = Math.floor((ms % 60000) / 1000).toString().padStart(2, '0');
+  const millis = Math.floor(ms % 1000).toString().padStart(3, '0');
+  return `${m}:${s}.${millis}`;
+}
+
+/**
+ * 把 KRC 明文转成宿主使用的增强 LRC。
+ *
+ * KRC：`[12500,4200]<0,300,0>運<300,400,0>命`
+ * 增强 LRC：`[00:12.500]<00:12.500>運<00:12.800>命`
+ *
+ * 字标签里的 offset 是**相对行首**的偏移，必须加上行 start 才是绝对时间。
+ * 解析失败返回空串，调用方据此退回行级歌词。
+ */
+export function krcToEnhancedLrc(krc: string): string {
+  if (!krc) return '';
+  const out: string[] = [];
+  for (const rawLine of krc.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = KRC_LINE_RE.exec(line);
+    if (!m) continue; // 元数据行（[id:] / [ar:] 等）
+    const lineStart = Number(m[1]);
+    if (!Number.isFinite(lineStart)) continue;
+    const rest = m[3] ?? '';
+
+    // 每个字标签的起点 → 文本（到下一个标签前为止）。
+    const tags = Array.from(rest.matchAll(KRC_WORD_RE));
+    if (tags.length === 0) {
+      const plain = rest.trim();
+      if (plain) out.push(`${msToLrcTime(lineStart)}${plain}`);
+      continue;
+    }
+
+    let row = '';
+    for (let i = 0; i < tags.length; i += 1) {
+      const tag = tags[i];
+      const offset = Number(tag[1]);
+      const start = tag.index + tag[0].length;
+      const end = i + 1 < tags.length ? tags[i + 1].index : rest.length;
+      const text = rest.substring(start, end);
+      if (!text) continue;
+      const abs = lineStart + (Number.isFinite(offset) ? offset : 0);
+      // 行首只写一次行级时间戳，行内每个字写 `<绝对时间>`。
+      row += `${row ? '' : msToLrcTime(lineStart)}<${msToWordTime(abs)}>${text}`;
+    }
+    if (row) out.push(row);
+  }
+  return out.join('\n');
+}
+
+/**
+ * 从 KRC 的 `[language:]` 元数据里取翻译。
+ *
+ * 格式：`[language:<base64>]`，解码后是
+ * `{"content":[{"language":0,"lyricContent":[["行1"],["行2"]]}]}`，
+ * `language=0` 是中文翻译，`language=1` 是音译。lyricContent 不带时间戳，
+ * 需要按行序套上 KRC 的时间戳。
+ */
+function extractKrcTranslation(krc: string): string {
+  const m = /^\[language:(.+)\]$/m.exec(krc);
+  if (!m) return '';
+  let json: string;
+  try {
+    json = base64DecodeUtf8(m[1]);
+  } catch {
+    return '';
+  }
+  let data: AnyRecord;
+  try {
+    data = JSON.parse(json);
+  } catch {
+    return '';
+  }
+  const groups = Array.isArray(data?.content) ? data.content : [];
+  const chinese = groups.find((g: AnyRecord) => Number(g?.language) === 0);
+  const rows = Array.isArray(chinese?.lyricContent) ? chinese.lyricContent : [];
+  if (rows.length === 0) return '';
+
+  // 逐行套用 KRC 的时间戳（跳过元数据行，顺序与歌词行一致）。
+  const times: string[] = [];
+  for (const rawLine of krc.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const lm = KRC_LINE_RE.exec(line);
+    if (!lm) continue;
+    times.push(msToLrcTime(Number(lm[1])));
+  }
+
+  const out: string[] = [];
+  for (let i = 0; i < rows.length && i < times.length; i += 1) {
+    const row = rows[i];
+    const text = Array.isArray(row) ? row.join('') : '';
+    if (text.trim()) out.push(`${times[i]}${text}`);
+  }
+  return out.join('\n');
 }
 
 // ---------- 榜单 ----------
