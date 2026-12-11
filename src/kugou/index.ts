@@ -28,13 +28,13 @@ import {
 
 pm.definePlugin({
   name: '酷狗音乐',
-  version: '1.1.3',
+  version: '1.1.4',
   apiVersion: '2.0.0',
   author: 'pomelo',
   description: '酷狗音乐音源：搜索、取链、歌词、榜单、歌单、歌手与专辑、评论、导入',
   update: {
     url: 'https://raw.githubusercontent.com/rangdl/pomelo-plugin/refs/heads/main/dist/kugou.js',
-    log: 'v1.1.3：修复宿主 ctx.auth 嵌套结构下的凭证读取；适配 ctx.http 新接口（不再按状态码抛错）。',
+    log: 'v1.1.4：歌词支持逐字（KRC 客户端解密）、翻译与音译（KRC [language:] 按 type 区分）。',
   },
   sources: [
     {
