@@ -68,6 +68,20 @@ export type MediaSource = {
   quality?: string;
 };
 
+/**
+ * `getLyric` 的返回结构。
+ *
+ * - `lyric`：行级 LRC，必填（兜底）。
+ * - `translation`：翻译 LRC，可选。
+ * - `wordByWord`：逐字歌词，**增强 LRC** 格式（行内带 `<mm:ss.xxx>字`），
+ *   可选。宿主解析失败会静默退回行级 `lyric`，所以格式错误不会导致无歌词。
+ */
+export type PluginLyric = {
+  lyric: string;
+  translation?: string;
+  wordByWord?: string;
+};
+
 export type Source = {
   key: string;
   name: string;
@@ -215,10 +229,11 @@ export type PluginConfig = {
     ctx: PluginCtx,
     params: { track: Track; quality: string },
   ) => Promise<MediaSource | null>;
+  /** 歌词；返回结构见 [PluginLyric]。 */
   getLyric?: (
     ctx: PluginCtx,
     params: { track: Track },
-  ) => Promise<string | { lyric: string; translation?: string }>;
+  ) => Promise<string | PluginLyric>;
   getMusicInfo?: (ctx: PluginCtx, params: { track: Track }) => Promise<Track>;
   getMusicComments?: (
     ctx: PluginCtx,

@@ -618,3 +618,57 @@ test('loginRefresh 有凭证时刷新 profile', async () => {
   assert.equal(result.profile.vip, true);
   assert.match(result.profile.avatar, /^https:\/\//);
 });
+
+test('YRC 转增强 LRC：字标签是绝对时间，不加行首', async () => {
+  const config = loadPlugin();
+  // YRC 的 (start,dur,prop) 是绝对时间，与 KRC 的相对偏移不同。
+  const yrc = [
+    '[12500,4200](12500,300,0)運(12800,400,0)命(13200,500,0)の(13700,600,0)華',
+  ].join('\n');
+
+  const ctx = withAes(
+    createMockCtx({
+      routes: {
+        'POST https://interfacepc.music.163.com/eapi/song/lyric/v1': () => ({
+          body: { code: 200, yrc: { lyric: yrc } },
+        }),
+        'GET https://music.163.com/api/song/lyric': () => ({
+          body: { code: 200, lrc: { lyric: '[00:12.50]運命の華' } },
+        }),
+      },
+    }),
+  );
+
+  const result = await config.getLyric(ctx, {
+    track: { id: '186016', title: 'x', artists: [] },
+  });
+
+  // 行首时间戳 12500 与第一个字的绝对时间一致，说明没有重复叠加行首。
+  assert.equal(
+    result.wordByWord,
+    '[00:12.500]<00:12.500>運<00:12.800>命<00:13.200>の<00:13.700>華',
+  );
+  assert.equal(result.lyric, '[00:12.50]運命の華');
+});
+
+test('eapi 失败时退回行级歌词，不抛错', async () => {
+  const config = loadPlugin();
+  const ctx = withAes(
+    createMockCtx({
+      routes: {
+        'POST https://interfacepc.music.163.com/eapi/song/lyric/v1': () => {
+          throw new Error('eapi down');
+        },
+        'GET https://music.163.com/api/song/lyric': () => ({
+          body: { code: 200, lrc: { lyric: '[00:01.00]只有行级' } },
+        }),
+      },
+    }),
+  );
+
+  const result = await config.getLyric(ctx, {
+    track: { id: '1', title: 'x', artists: [] },
+  });
+  assert.equal(result.lyric, '[00:01.00]只有行级');
+  assert.equal(result.wordByWord, undefined);
+});

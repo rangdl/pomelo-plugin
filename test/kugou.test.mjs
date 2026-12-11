@@ -130,9 +130,13 @@ test('歌词返回 LRC 文本', async () => {
         status: 200,
         body: { candidates: [{ id: 1, accesskey: 'key' }] },
       }),
-      'GET https://lyrics.kugou.com/download': () => ({
+      // KRC 与 LRC 并发请求同一个地址，必须按 fmt 区分，否则会把 LRC 当 KRC 解析。
+      'GET https://lyrics.kugou.com/download': (req) => ({
         status: 200,
-        body: { content: Buffer.from(lrc, 'utf8').toString('base64') },
+        body:
+          req.params?.fmt === 'krc'
+            ? { content: '' }
+            : { content: Buffer.from(lrc, 'utf8').toString('base64') },
       }),
     },
   });
@@ -140,7 +144,8 @@ test('歌词返回 LRC 文本', async () => {
   const lyric = await config.getLyric(ctx, {
     track: { id: 'hash', title: '晴天', artists: ['周杰伦'], duration: 269 },
   });
-  assert.equal(lyric, lrc);
+  assert.equal(lyric.lyric, lrc);
+  assert.equal(lyric.wordByWord, undefined, 'KRC 为空时不应产生逐字歌词');
 });
 
 test('榜单返回 TopList 与曲目', async () => {
@@ -636,4 +641,71 @@ test('概念版每日 VIP：开关、单次运行去重与 131001', async () => 
     dup.__logs.some((entry) => String(entry[1]).includes('已领取过')),
     '应记录“今日免费 VIP 已领取过”',
   );
+});
+
+test('KRC 转增强 LRC：字标签偏移要加行首时间', async () => {
+  const config = loadPlugin();
+  // KRC 的 <offset,...> 是相对行首的偏移，增强 LRC 要绝对时间。
+  const krc = [
+    '[id:$00000000]',
+    '[ti:運命の華]',
+    '[12500,4200]<0,300,0>運<300,400,0>命<700,500,0>の<1200,600,0>華',
+    '[17000,1000]<0,500,0>二<500,500,0>行',
+  ].join('\n');
+
+  const ctx = createMockCtx({
+    routes: {
+      'GET https://lyrics.kugou.com/search': () => ({
+        status: 200,
+        body: { candidates: [{ id: 1, accesskey: 'key' }] },
+      }),
+      'GET https://lyrics.kugou.com/download': (req) => ({
+        status: 200,
+        body: {
+          content:
+            req.params?.fmt === 'krc'
+              ? Buffer.from(krc, 'utf8').toString('base64')
+              : Buffer.from('[00:12.50]運命の華', 'utf8').toString('base64'),
+        },
+      }),
+    },
+  });
+
+  const result = await config.getLyric(ctx, {
+    track: { id: 'hash', title: 'x', artists: [] },
+  });
+
+  // 元数据行必须被丢掉，逐字行保留绝对时间。
+  assert.equal(
+    result.wordByWord,
+    '[00:12.500]<00:12.500>運<00:12.800>命<00:13.200>の<00:13.700>華\n' +
+      '[00:17.000]<00:17.000>二<00:17.500>行',
+  );
+});
+
+test('KRC 为空时只返回行级歌词，不产生逐字字段', async () => {
+  const config = loadPlugin();
+  const ctx = createMockCtx({
+    routes: {
+      'GET https://lyrics.kugou.com/search': () => ({
+        status: 200,
+        body: { candidates: [{ id: 1, accesskey: 'key' }] },
+      }),
+      'GET https://lyrics.kugou.com/download': (req) => ({
+        status: 200,
+        body: {
+          content:
+            req.params?.fmt === 'krc'
+              ? ''
+              : Buffer.from('[00:01.00]行级', 'utf8').toString('base64'),
+        },
+      }),
+    },
+  });
+
+  const result = await config.getLyric(ctx, {
+    track: { id: 'hash', title: 'x', artists: [] },
+  });
+  assert.equal(result.lyric, '[00:01.00]行级');
+  assert.equal(result.wordByWord, undefined);
 });

@@ -5,6 +5,7 @@ import type {
   MediaSource,
   Page,
   PluginCtx,
+  PluginLyric,
   SearchType,
   Sheet,
   Tag,
@@ -69,7 +70,7 @@ async function getMediaSource(
 async function getLyric(
   ctx: PluginCtx,
   params: { track: Track },
-): Promise<string | { lyric: string; translation?: string }> {
+): Promise<string | PluginLyric> {
   const data = (await ctx.http.get(`${base(ctx)}/lyric`, {
     params: { id: params.track.id },
   })).data;

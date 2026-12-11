@@ -255,7 +255,7 @@ ctx = {
 |---|---|---|
 | `search` | `{ query, page, type }` | `Page<Track \| Sheet \| Artist \| Album>`，按 `type` |
 | `getMediaSource` | `{ track, quality }` | `{ url, headers?, quality? } \| null` |
-| `getLyric` | `{ track }` | `string \| { lyric, translation? }`（一律 LRC 文本） |
+| `getLyric` | `{ track }` | `string \| { lyric, translation?, wordByWord? }`（LRC 文本，见 6.2） |
 | `getMusicInfo` | `{ track }` | `Track` |
 | `getMusicComments` | `{ track, page, sort }` | `Page<Comment>` |
 | `getTopLists` | `{}` | `TopList[] \| TopListGroup[]` |
@@ -428,6 +428,43 @@ loginStart(method, inputs)
 - 未登录、缺少必要字段或上报失败时应静默返回，不要抛错，不要影响播放。
 - 上报是「尽力而为」：宿主不等待结果、不重试，失败只写日志。
 - 不实现该方法的插件不受影响；`getRecommend` 的「最近收听」只是读取，二者互不依赖。
+
+### 6.4 歌词与逐字歌词（`getLyric`）
+
+```ts
+type PluginLyric = {
+  lyric: string;        // 行级 LRC，必填
+  translation?: string; // 翻译 LRC
+  wordByWord?: string;  // 逐字增强 LRC，可选
+};
+```
+
+| 字段 | 格式 | 说明 |
+|---|---|---|
+| `lyric` | 行级 LRC | `[mm:ss.xxx]整句`。**必填**，是兜底路径 |
+| `translation` | 行级 LRC | 时间戳与 `lyric` 对齐；宿主按 300ms 容差匹配 |
+| `wordByWord` | **增强 LRC** | 行首行级时间戳 + 行内逐字标签，见下 |
+
+也可以直接返回字符串（等价于 `{ lyric: <字符串> }`）。
+
+**增强 LRC 的逐字标签**：
+
+```
+[00:12.500]<00:12.500>運<00:12.800>命<00:13.300>の<00:13.900>華
+```
+
+- 每个 `<mm:ss.xxx>` 是**绝对时间**（相对歌曲起点），不是相对行首的偏移。
+- 标签后到下一个标签前的内容属于该字；一行内至少两个标签才算逐字。
+- 行首的行级时间戳仍然必填，否则宿主无法定位这一行。
+
+**为什么单独开字段而不是塞进 `lyric`**：`lyric` 是兜底，任何情况下都要能显示；
+`wordByWord` 是增强，宿主解析失败会**静默退回** `lyric`。混在一起的话，一处
+逐字格式错误会让整首歌没有歌词。
+
+**原始逐字格式要在插件内转换**：网易云 YRC（`(start,dur,prop)` 绝对时间）、
+酷狗 KRC（`<offset,dur,prop>` 相对行首）都不能直接给宿主，插件负责转成上面的
+增强 LRC。参考 `src/netease/api.ts` 的 `yrcToEnhancedLrc` 与 `src/kugou/api.ts`
+的 `krcToEnhancedLrc`。
 
 ## 7. 初始化与生命周期
 
