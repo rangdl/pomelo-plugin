@@ -419,8 +419,16 @@ export function yrcToEnhancedLrc(yrc: string): string {
       const end = i + 1 < tags.length ? tags[i + 1].index : rest.length;
       const text = rest.substring(start, end);
       if (!text) continue;
-      // 行首只写一次行级时间戳，行内每个字写 `<绝对时间>`。
-      row += `${row ? '' : msToLrcTime(Number(m[1]))}<${msToWordTime(Number(tag[1]))}>${text}`;
+      // 行首只写一次行级时间戳，行内每个字写 `<绝对时间[,时长]>`。
+      // YRC 的 `(start,dur,prop)` 里 dur 是真实演唱时长，带上它宿主才能
+      // 知道「这个字唱完没有」——只给起点时行末字和字间有间隔的行都会偏。
+      const abs = Number(tag[1]);
+      const dur = Number(tag[2]);
+      const tagText =
+        Number.isFinite(dur) && dur > 0
+          ? `<${msToWordTime(abs)},${Math.round(dur)}>`
+          : `<${msToWordTime(abs)}>`;
+      row += `${row ? '' : msToLrcTime(Number(m[1]))}${tagText}${text}`;
     }
     if (row) out.push(row);
   }

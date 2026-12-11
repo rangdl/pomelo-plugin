@@ -698,8 +698,8 @@ test('KRC 转增强 LRC：字标签偏移要加行首时间', async () => {
   // 元数据行必须被丢掉，逐字行保留绝对时间。
   assert.equal(
     result.wordByWord,
-    '[00:12.500]<00:12.500>運<00:12.800>命<00:13.200>の<00:13.700>華\n' +
-      '[00:17.000]<00:17.000>二<00:17.500>行',
+    '[00:12.500]<00:12.500,300>運<00:12.800,400>命<00:13.200,500>の<00:13.700,600>華\n' +
+      '[00:17.000]<00:17.000,500>二<00:17.500,500>行',
   );
 });
 
@@ -755,7 +755,10 @@ test('概念版也返回逐字歌词（KRC 转增强 LRC）', async () => {
     track: { id: 'hash', title: 'x', artists: [] },
   });
   assert.equal(result.lyric, '[00:12.50]運命');
-  assert.equal(result.wordByWord, '[00:12.500]<00:12.500>運<00:12.800>命');
+  assert.equal(
+    result.wordByWord,
+    '[00:12.500]<00:12.500,300>運<00:12.800,400>命',
+  );
 });
 
 test('KRC 由客户端解密：服务端只给密文', async () => {
@@ -785,7 +788,10 @@ test('KRC 由客户端解密：服务端只给密文', async () => {
     track: { id: 'hash', title: 'x', artists: [] },
   });
   assert.equal(result.lyric, '[00:12.50]運命');
-  assert.equal(result.wordByWord, '[00:12.500]<00:12.500>運<00:12.800>命');
+  assert.equal(
+    result.wordByWord,
+    '[00:12.500]<00:12.500,300>運<00:12.800,400>命',
+  );
 });
 
 test('KRC magic 不对时静默退回行级歌词', async () => {
@@ -992,7 +998,10 @@ test('getLyric 带 candidate 时按该候选取词，不再重新匹配', async 
   });
 
   assert.equal(result.lyric, '[00:01.00]选中');
-  assert.equal(result.wordByWord, '[00:01.000]<00:01.000>选<00:01.500>中');
+  assert.equal(
+    result.wordByWord,
+    '[00:01.000]<00:01.000,500>选<00:01.500,500>中',
+  );
   assert.ok(!seen.includes('search'), '指定候选时不该再调歌词搜索接口');
   assert.ok(
     seen.some((s) => s === 'download:picked:KEY-PICKED'),
@@ -1089,4 +1098,73 @@ test('hash 查不到候选时退回关键词再查一次', async () => {
 
   assert.equal(result.lyric, '[00:01.00]关键词命中');
   assert.ok(urls.length >= 2, 'hash 失败后应再用关键词查一次');
+});
+
+test('KRC 逐字时长原样带进增强 LRC，不被「到下一个字」替代', async () => {
+  const config = loadPlugin();
+  // 实测 Lemon 的真实数据：行末字「ば」要唱 456ms，而它下一个标签不存在。
+  // 旧实现按「到下一个字起点」估算 → 行末字时长 0 → 渲染层退化成固定值，
+  // 表现为「字已经唱过去了，光带还没扫完」。
+  const krc = [
+    '[62220,1530]<0,551,0>夢<551,368,0>な<919,153,0>ら<1072,456,0>ば',
+  ].join('\n');
+
+  const ctx = createMockCtx({
+    routes: {
+      'GET https://lyrics.kugou.com/search': () => ({
+        status: 200,
+        body: { candidates: [{ id: 1, accesskey: 'key' }] },
+      }),
+      'GET https://lyrics.kugou.com/download': (req) => ({
+        status: 200,
+        body: {
+          content:
+            req.params?.fmt === 'krc'
+              ? encryptKrc(krc)
+              : Buffer.from('[01:02.22]夢ならば', 'utf8').toString('base64'),
+        },
+      }),
+    },
+  });
+
+  const result = await config.getLyric(ctx, {
+    track: { id: 'hash', title: 'Lemon', artists: [] },
+  });
+
+  assert.equal(
+    result.wordByWord,
+    '[01:02.220]<01:02.220,551>夢<01:02.771,368>な<01:03.139,153>ら<01:03.292,456>ば',
+    '每个字都要带上自己的真实时长，尤其是行末字',
+  );
+});
+
+test('KRC 时长非法时退回不带时长的写法（由宿主兜底）', async () => {
+  const config = loadPlugin();
+  const krc = '[1000,1000]<0,0,0>甲<500,-1,0>乙';
+  const ctx = createMockCtx({
+    routes: {
+      'GET https://lyrics.kugou.com/search': () => ({
+        status: 200,
+        body: { candidates: [{ id: 1, accesskey: 'key' }] },
+      }),
+      'GET https://lyrics.kugou.com/download': (req) => ({
+        status: 200,
+        body: {
+          content:
+            req.params?.fmt === 'krc'
+              ? encryptKrc(krc)
+              : Buffer.from('[00:01.00]甲乙', 'utf8').toString('base64'),
+        },
+      }),
+    },
+  });
+
+  const result = await config.getLyric(ctx, {
+    track: { id: 'hash', title: 'x', artists: [] },
+  });
+  assert.equal(
+    result.wordByWord,
+    '[00:01.000]<00:01.000>甲<00:01.500>乙',
+    '时长 <= 0 时不应写出 ,0 这类无意义标签',
+  );
 });

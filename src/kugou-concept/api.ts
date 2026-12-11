@@ -2068,10 +2068,16 @@ function msToWordTime(ms: number): string {
  * 把 KRC 明文转成宿主使用的增强 LRC。
  *
  * KRC：`[12500,4200]<0,300,0>運<300,400,0>命`
- * 增强 LRC：`[00:12.500]<00:12.500>運<00:12.800>命`
+ * 增强 LRC：`[00:12.500]<00:12.500,300>運<00:12.800,400>命`
  *
  * 字标签里的 offset 是**相对行首**的偏移，必须加上行 start 才是绝对时间。
  * 解析失败返回空串，调用方据此退回行级歌词。
+ *
+ * **为什么标签要带时长**：KRC 的 `<offset,duration>` 里 duration 是原曲作者
+ * 标注的真实演唱时长，逐字扫光的羽化按「字宽 + 时长」自适应，渲染层也靠
+ * 它判断「这个字唱完没有」。只给起点的话宿主只能拿「到下一个字起点的距离」
+ * 猜——每行最后一个字没有下一个字可参照（会退化成固定值），字间有间隔时
+ * 又会把间隔算进前一个字。两种情况都表现为「字已经唱过去了，光带还没扫完」。
  */
 export function krcToEnhancedLrc(krc: string): string {
   if (!krc) return '';
@@ -2099,13 +2105,19 @@ export function krcToEnhancedLrc(krc: string): string {
     for (let i = 0; i < tags.length; i += 1) {
       const tag = tags[i];
       const offset = Number(tag[1]);
+      const duration = Number(tag[2]);
       const start = tag.index + tag[0].length;
       const end = i + 1 < tags.length ? tags[i + 1].index : rest.length;
       const text = rest.substring(start, end);
       if (!text) continue;
       const abs = lineStart + (Number.isFinite(offset) ? offset : 0);
-      // 行首只写一次行级时间戳，行内每个字写 `<绝对时间>`。
-      row += `${row ? '' : msToLrcTime(lineStart)}<${msToWordTime(abs)}>${text}`;
+      // 行首只写一次行级时间戳，行内每个字写 `<绝对时间[,时长]>`。
+      // 时长非正时退回不带时长的老写法，让宿主自己兜底。
+      const tagText =
+        Number.isFinite(duration) && duration > 0
+          ? `<${msToWordTime(abs)},${Math.round(duration)}>`
+          : `<${msToWordTime(abs)}>`;
+      row += `${row ? '' : msToLrcTime(lineStart)}${tagText}${text}`;
     }
     if (row) out.push(row);
   }

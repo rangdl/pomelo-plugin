@@ -28,13 +28,13 @@ import {
 
 pm.definePlugin({
   name: '酷狗概念版',
-  version: '1.2.3',
+  version: '1.2.4',
   apiVersion: '2.0.0',
   author: 'pomelo',
   description: '酷狗音乐音源：搜索、取链、歌词、榜单、歌单、歌手与专辑、评论、导入',
   update: {
     url: 'https://raw.githubusercontent.com/rangdl/pomelo-plugin/refs/heads/main/dist/kugou-concept.js',
-    log: 'v1.2.3：支持按歌名歌手搜索歌词版本（search type=lyric）与指定版本取词（getLyric candidate）。',
+    log: 'v1.2.4：逐字歌词带真实时长，修复「字已唱过、光带还没扫完」。',
   },
   sources: [
     {
