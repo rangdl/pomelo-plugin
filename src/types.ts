@@ -74,14 +74,25 @@ export type MediaSource = {
  * - `lyric`：行级 LRC，必填（兜底）。
  * - `translation`：翻译 LRC，可选。
  * - `romanization`：音译/罗马音 LRC，可选。
- * - `wordByWord`：逐字歌词，**增强 LRC** 格式（行内带 `<mm:ss.xxx>字`），
- *   可选。宿主解析失败会静默退回行级 `lyric`，所以格式错误不会导致无歌词。
+ * - `wordByWord`：逐字歌词，**原样透传平台原始明文**，可选。
+ *   可以是增强 LRC / 酷狗 KRC / 网易云 YRC 任意一种，宿主按内容自动识别
+ *   （见 docs/plugin-format.md §6.4）。插件只负责解密，**不要转格式**——
+ *   转换有损，第一版就把 KRC 的字时长丢了。
+ *   宿主解析失败会静默退回行级 `lyric`，所以格式错误不会导致无歌词。
  */
 export type PluginLyric = {
   lyric: string;
   translation?: string;
   romanization?: string;
   wordByWord?: string;
+  /**
+   * 逐字歌词的**兼容副本**：增强 LRC 格式，供尚不认识平台原始格式的
+   * 老宿主使用。新宿主优先读 `wordByWord`，不会用到这个字段。
+   *
+   * 只在「插件能更新、App 不一定更新」时才需要提供。两种格式都给时
+   * 宿主按 `wordByWord` 优先。
+   */
+  wordByWordLrc?: string;
 };
 
 /**

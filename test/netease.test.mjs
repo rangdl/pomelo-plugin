@@ -619,7 +619,7 @@ test('loginRefresh 有凭证时刷新 profile', async () => {
   assert.match(result.profile.avatar, /^https:\/\//);
 });
 
-test('YRC 转增强 LRC：字标签是绝对时间，不加行首', async () => {
+test('YRC 原样透传：插件不改格式，宿主自己解析', async () => {
   const config = loadPlugin();
   // YRC 的 (start,dur,prop) 是绝对时间，与 KRC 的相对偏移不同。
   const yrc = [
@@ -644,11 +644,9 @@ test('YRC 转增强 LRC：字标签是绝对时间，不加行首', async () => 
   });
 
   // 行首时间戳 12500 与第一个字的绝对时间一致，说明没有重复叠加行首。
-  // 每个字都带上 YRC 里的真实时长（行末字也不例外）。
-  assert.equal(
-    result.wordByWord,
-    '[00:12.500]<00:12.500,300>運<00:12.800,400>命<00:13.200,500>の<00:13.700,600>華',
-  );
+  // 插件不再转格式：原样返回 YRC 明文。宿主的 detectLyricFormat 会认出
+  // `[start,dur](start,dur,prop)` 是 YRC（字标签是圆括号）。
+  assert.equal(result.wordByWord, yrc);
   assert.equal(result.lyric, '[00:12.50]運命の華');
 });
 

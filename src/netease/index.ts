@@ -22,13 +22,13 @@ import {
 
 pm.definePlugin({
   name: '网易云音乐',
-  version: '1.0.1',
+  version: '1.1.0',
   apiVersion: '2.0.0',
   author: 'pomelo',
   description: '网易云音乐音源：搜索、取链、歌词、歌单、专辑、榜单、推荐与扫码登录',
   update: {
     url: 'https://raw.githubusercontent.com/rangdl/pomelo-plugin/refs/heads/main/dist/netease.js',
-    log: 'v1.0.1：逐字歌词带真实时长，修复「字已唱过、光带还没扫完」。',
+    log: 'v1.1.0：逐字歌词改为原样透传 YRC 明文，不再在插件里转格式。',
   },
   sources: [
     {

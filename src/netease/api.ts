@@ -368,73 +368,6 @@ export async function getMediaSource(
 
 // ---------- 歌词 ----------
 
-/** YRC 明文里的行时间戳：`[start_ms,duration_ms]`。 */
-const YRC_LINE_RE = /^\[(\d+),(\d+)\](.*)$/;
-/** YRC 明文里的字标签：`(start_ms,duration_ms,prop)`，时间是**绝对时间**。 */
-const YRC_WORD_RE = /\((\d+),(\d+),-?\d+\)/g;
-
-function msToLrcTime(ms: number): string {
-  return `[${msToWordTime(ms)}]`;
-}
-
-/** 毫秒 → `mm:ss.xxx`（不带括号），用于行内的 `<...>` 逐字标签。 */
-function msToWordTime(ms: number): string {
-  const m = Math.floor(ms / 60000).toString().padStart(2, '0');
-  const s = Math.floor((ms % 60000) / 1000).toString().padStart(2, '0');
-  const millis = Math.floor(ms % 1000).toString().padStart(3, '0');
-  return `${m}:${s}.${millis}`;
-}
-
-/**
- * 把 YRC 明文转成宿主使用的增强 LRC。
- *
- * YRC：`[12500,4200](12500,300,0)運(12800,400,0)命`
- * 增强 LRC：`[00:12.500]<00:12.500>運<00:12.800>命`
- *
- * YRC 的字标签用的是**绝对时间**（不是相对行首的偏移），与 KRC 不同，
- * 这里不能加行 start。解析失败返回空串，调用方退回行级歌词。
- */
-export function yrcToEnhancedLrc(yrc: string): string {
-  if (!yrc) return '';
-  const out: string[] = [];
-  for (const rawLine of yrc.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    // 部分响应的首行是 JSON 头（`{"t":0,"c":[...]}`），没有行时间戳，跳过。
-    const m = YRC_LINE_RE.exec(line);
-    if (!m) continue;
-    const rest = m[3] ?? '';
-
-    const tags = Array.from(rest.matchAll(YRC_WORD_RE));
-    if (tags.length === 0) {
-      const plain = rest.trim();
-      if (plain) out.push(`${msToLrcTime(Number(m[1]))}${plain}`);
-      continue;
-    }
-
-    let row = '';
-    for (let i = 0; i < tags.length; i += 1) {
-      const tag = tags[i];
-      const start = tag.index + tag[0].length;
-      const end = i + 1 < tags.length ? tags[i + 1].index : rest.length;
-      const text = rest.substring(start, end);
-      if (!text) continue;
-      // 行首只写一次行级时间戳，行内每个字写 `<绝对时间[,时长]>`。
-      // YRC 的 `(start,dur,prop)` 里 dur 是真实演唱时长，带上它宿主才能
-      // 知道「这个字唱完没有」——只给起点时行末字和字间有间隔的行都会偏。
-      const abs = Number(tag[1]);
-      const dur = Number(tag[2]);
-      const tagText =
-        Number.isFinite(dur) && dur > 0
-          ? `<${msToWordTime(abs)},${Math.round(dur)}>`
-          : `<${msToWordTime(abs)}>`;
-      row += `${row ? '' : msToLrcTime(Number(m[1]))}${tagText}${text}`;
-    }
-    if (row) out.push(row);
-  }
-  return out.join('\n');
-}
-
 export async function getLyric(
   ctx: PluginCtx,
   params: { track: Track },
@@ -457,7 +390,12 @@ export async function getLyric(
   };
 }
 
-/** 通过 eapi 取逐字歌词（YRC）并转成增强 LRC；拿不到返回空串。 */
+/**
+ * 通过 eapi 取逐字歌词（YRC），**原样返回**，不转格式。
+ *
+ * YRC 的 `[start,dur](start,dur,prop)字` 由宿主自己识别。插件只负责取，
+ * 不在中间做格式改写——改写是有损的（第一版就把字时长丢了）。
+ */
 async function fetchYrc(ctx: PluginCtx, id: string): Promise<string> {
   const body = await eapi<AnyRecord>(ctx, '/api/song/lyric/v1', {
     id,
@@ -471,7 +409,7 @@ async function fetchYrc(ctx: PluginCtx, id: string): Promise<string> {
     yrv: 0,
   });
   const yrc = body?.yrc?.lyric;
-  return typeof yrc === 'string' ? yrcToEnhancedLrc(yrc) : '';
+  return typeof yrc === 'string' ? yrc : '';
 }
 
 // ---------- 曲目详情 ----------

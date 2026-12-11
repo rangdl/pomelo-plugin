@@ -2016,16 +2016,21 @@ async function fetchLyricForCandidate(
 
   if (!lrc && !krc) return '';
 
-  // KRC 明文形如 `[start,duration]<offset,duration,prop>字...`，
-  // 与宿主支持的增强 LRC（`<mm:ss.xxx>字`）不同，这里就地转换。
-  const wordByWord = krc ? krcToEnhancedLrc(krc) : '';
+  // 逐字歌词**原样透传** KRC 明文，不在插件里转格式。
+  //
+  // 转换是有损的：第一版就是把字标签的真实 duration 丢了（宿主只能靠
+  // 「到下一个字起点的距离」猜，行末字永远猜错），表现为「字已经唱过去了，
+  // 光带还没扫完」。宿主会自动识别格式，插件只负责解密。
+  const wordByWord = krc;
   // 翻译与音译都只在 KRC 的 [language:] 里，行级 LRC 接口不返回。
   const lang = krc ? decodeLanguageSection(krc) : { translation: '', romanization: '' };
   return {
     lyric: lrc,
     translation: lang.translation || undefined,
     romanization: lang.romanization || undefined,
+    // 新宿主导 `wordByWord`（优先），老宿主导 `wordByWordLrc`。
     wordByWord: wordByWord || undefined,
+    wordByWordLrc: krc ? krcToEnhancedLrc(krc) || undefined : undefined,
   };
 }
 
@@ -2065,19 +2070,17 @@ function msToWordTime(ms: number): string {
 }
 
 /**
- * 把 KRC 明文转成宿主使用的增强 LRC。
+ * 把 KRC 明文转成增强 LRC，**仅用于兼容老宿主**。
+ *
+ * 新宿主直接解析 `wordByWord` 里的 KRC 明文，不走这里。老宿主只认增强 LRC，
+ * 插件同时给 `wordByWordLrc` 让它们仍能看到逐字歌词。
  *
  * KRC：`[12500,4200]<0,300,0>運<300,400,0>命`
  * 增强 LRC：`[00:12.500]<00:12.500,300>運<00:12.800,400>命`
  *
  * 字标签里的 offset 是**相对行首**的偏移，必须加上行 start 才是绝对时间。
- * 解析失败返回空串，调用方据此退回行级歌词。
- *
- * **为什么标签要带时长**：KRC 的 `<offset,duration>` 里 duration 是原曲作者
- * 标注的真实演唱时长，逐字扫光的羽化按「字宽 + 时长」自适应，渲染层也靠
- * 它判断「这个字唱完没有」。只给起点的话宿主只能拿「到下一个字起点的距离」
- * 猜——每行最后一个字没有下一个字可参照（会退化成固定值），字间有间隔时
- * 又会把间隔算进前一个字。两种情况都表现为「字已经唱过去了，光带还没扫完」。
+ * 时长原样带上——老宿主即使解析出时长也会忽略，但新宿主万一读的是这条
+ * 降级路径（`wordByWord` 为空时），也不至于丢字段。
  */
 export function krcToEnhancedLrc(krc: string): string {
   if (!krc) return '';
@@ -2085,7 +2088,7 @@ export function krcToEnhancedLrc(krc: string): string {
   for (const rawLine of krc.split(/\r?\n/)) {
     // 酷狗返回的 KRC 明文首行带 UTF-8 BOM，而 JS 的 trim() 不剥 U+FEFF
     // （它不是空白字符）。不显式去掉的话首行会匹配不上行时间戳。
-    const line = rawLine.replace(/^﻿/, '').trim();
+    const line = rawLine.replace(/^\uFEFF/, '').trim();
     if (!line) continue;
     const m = KRC_LINE_RE.exec(line);
     if (!m) continue; // 元数据行（[id:] / [ar:] 等）
@@ -2112,7 +2115,6 @@ export function krcToEnhancedLrc(krc: string): string {
       if (!text) continue;
       const abs = lineStart + (Number.isFinite(offset) ? offset : 0);
       // 行首只写一次行级时间戳，行内每个字写 `<绝对时间[,时长]>`。
-      // 时长非正时退回不带时长的老写法，让宿主自己兜底。
       const tagText =
         Number.isFinite(duration) && duration > 0
           ? `<${msToWordTime(abs)},${Math.round(duration)}>`
@@ -2123,6 +2125,7 @@ export function krcToEnhancedLrc(krc: string): string {
   }
   return out.join('\n');
 }
+
 
 /**
  * 从 KRC 的 `[language:]` 元数据里取翻译或音译。
