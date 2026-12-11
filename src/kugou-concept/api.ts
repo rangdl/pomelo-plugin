@@ -1761,6 +1761,10 @@ async function searchLyricCandidate(
  * `decode=true` 让服务端直接返回解密后的明文：KRC 是 zlib 压缩 + 异或加密的
  * 二进制，客户端自己解需要 zlib 能力，而 PM 的 ctx 没有暴露它。服务端解码
  * 走的是酷狗官方客户端的同一套逻辑，结果一致且不需要新增宿主能力。
+ *
+ * **解码后的明文在 `decodeContent` 字段里，不是 `content`**。`content` 在
+ * `decode=true` 时依然可能是 base64 密文——按 `content` 取值会拿到乱码，
+ * 表现为「有歌词但逐字是空的」。字段优先级与 md3Music / EchoMusic 一致。
  */
 async function downloadLyric(
   ctx: PluginCtx,
@@ -1780,10 +1784,15 @@ async function downloadLyric(
     headers: { 'User-Agent': WEB_UA },
   })).data;
 
+  // decode=true 的明文优先；上游不同版本用过这几个字段名。
+  const decoded =
+    response?.decodeContent ?? response?.decoded_content ?? response?.krcContent;
+  if (typeof decoded === 'string' && decoded.trim()) return decoded;
+
+  // 没有 decodeContent 时退回 content，并自行判断是明文还是 base64。
   if (typeof response?.content !== 'string' || !response.content) return '';
-  // decode=true 时 content 已是明文；个别情况下仍返回 base64，按是否含 LRC
-  // 行时间戳判断，避免把明文再解一次 base64 得到乱码。
   const content = response.content;
+  // 明文一定含方括号（行时间戳或 KRC 元数据头）；base64 不含。
   if (content.includes('[') && content.includes(']')) return content;
   return base64DecodeUtf8(content);
 }
