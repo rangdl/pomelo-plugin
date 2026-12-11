@@ -10,6 +10,7 @@ import type {
   MediaSource,
   Page,
   PluginCtx,
+  PluginLyric,
   RecommendGroup,
   SearchType,
   Sheet,
@@ -1835,7 +1836,7 @@ function decodeKrc(ctx: PluginCtx, content: string): string {
 export async function getLyric(
   ctx: PluginCtx,
   params: { track: Track },
-): Promise<string | { lyric: string; translation?: string; wordByWord?: string }> {
+): Promise<string | PluginLyric> {
   const candidate = await searchLyricCandidate(ctx, params.track);
   if (!candidate) return '';
 
@@ -1851,10 +1852,12 @@ export async function getLyric(
   // KRC 明文形如 `[start,duration]<offset,duration,prop>字...`，
   // 与宿主支持的增强 LRC（`<mm:ss.xxx>字`）不同，这里就地转换。
   const wordByWord = krc ? krcToEnhancedLrc(krc) : '';
+  // 翻译与音译都只在 KRC 的 [language:] 里，行级 LRC 接口不返回。
+  const lang = krc ? decodeLanguageSection(krc) : { translation: '', romanization: '' };
   return {
     lyric: lrc,
-    // KRC 自带翻译时优先用它（酷狗翻译只存在 KRC 的 [language:] 字段里）。
-    translation: extractKrcTranslation(krc) || undefined,
+    translation: lang.translation || undefined,
+    romanization: lang.romanization || undefined,
     wordByWord: wordByWord || undefined,
   };
 }
@@ -1889,7 +1892,9 @@ export function krcToEnhancedLrc(krc: string): string {
   if (!krc) return '';
   const out: string[] = [];
   for (const rawLine of krc.split(/\r?\n/)) {
-    const line = rawLine.trim();
+    // 酷狗返回的 KRC 明文首行带 UTF-8 BOM，而 JS 的 trim() 不剥 U+FEFF
+    // （它不是空白字符）。不显式去掉的话首行会匹配不上行时间戳。
+    const line = rawLine.replace(/^﻿/, '').trim();
     if (!line) continue;
     const m = KRC_LINE_RE.exec(line);
     if (!m) continue; // 元数据行（[id:] / [ar:] 等）
@@ -1923,45 +1928,66 @@ export function krcToEnhancedLrc(krc: string): string {
 }
 
 /**
- * 从 KRC 的 `[language:]` 元数据里取翻译。
+ * 从 KRC 的 `[language:]` 元数据里取翻译或音译。
  *
  * 格式：`[language:<base64>]`，解码后是
- * `{"content":[{"language":0,"lyricContent":[["行1"],["行2"]]}]}`，
- * `language=0` 是中文翻译，`language=1` 是音译。lyricContent 不带时间戳，
- * 需要按行序套上 KRC 的时间戳。
+ * `{"content":[{"type":1,"language":0,"lyricContent":[["行1"],["行2"]]}]}`。
+ *
+ * **按 `type` 区分，不是 `language`**：实测同一首歌的两个 section 里
+ * `language` 都是 0，只有 `type` 不同——`1` 是翻译、`0` 是音译。
+ * 按 `language` 取会拿到第一个 section，碰巧是翻译时看着没错，
+ * 但取音译就永远取不到。（对齐 EchoMusic `decodeLanguageLine`）
+ *
+ * base64 里可能夹带换行/空白，先清洗字符再补 padding，否则 atob 会失败。
  */
-function extractKrcTranslation(krc: string): string {
+function decodeLanguageSection(krc: string): {
+  translation: string;
+  romanization: string;
+} {
+  const empty = { translation: '', romanization: '' };
   const m = /^\[language:(.+)\]$/m.exec(krc);
-  if (!m) return '';
-  let json: string;
-  try {
-    json = base64DecodeUtf8(m[1]);
-  } catch {
-    return '';
-  }
+  if (!m) return empty;
+
+  // 只保留合法 base64 字符并补齐 padding。
+  const cleaned = m[1].replace(/[^A-Za-z0-9+/=]/g, '');
+  if (!cleaned) return empty;
+  const pad = (4 - (cleaned.length % 4)) % 4;
   let data: AnyRecord;
   try {
-    data = JSON.parse(json);
+    data = JSON.parse(base64DecodeUtf8(cleaned + '='.repeat(pad)));
   } catch {
-    return '';
+    return empty;
   }
-  const groups = Array.isArray(data?.content) ? data.content : [];
-  const chinese = groups.find((g: AnyRecord) => Number(g?.language) === 0);
-  const rows = Array.isArray(chinese?.lyricContent) ? chinese.lyricContent : [];
-  if (rows.length === 0) return '';
 
-  // 逐行套用 KRC 的时间戳（跳过元数据行，顺序与歌词行一致）。
+  // 逐行时间戳：跳过元数据行，顺序与歌词行一致。
   const times: string[] = [];
   for (const rawLine of krc.split(/\r?\n/)) {
-    const line = rawLine.trim();
+    const line = rawLine.replace(/^﻿/, '').trim();
     const lm = KRC_LINE_RE.exec(line);
     if (!lm) continue;
     times.push(msToLrcTime(Number(lm[1])));
   }
 
+  const sections = Array.isArray(data?.content) ? data.content : [];
+  return {
+    translation: _sectionToLrc(
+      sections.find((s: AnyRecord) => Number(s?.type) === 1),
+      times,
+    ),
+    romanization: _sectionToLrc(
+      sections.find((s: AnyRecord) => Number(s?.type) === 0),
+      times,
+    ),
+  };
+}
+
+/** 把 `[language:]` 的一个 section 套上 KRC 行时间戳，拼成行级 LRC。 */
+function _sectionToLrc(section: AnyRecord | undefined, times: string[]): string {
+  const rows = Array.isArray(section?.lyricContent) ? section.lyricContent : [];
   const out: string[] = [];
   for (let i = 0; i < rows.length && i < times.length; i += 1) {
     const row = rows[i];
+    // 每行是字符串数组（按字拆开），直接拼接。
     const text = Array.isArray(row) ? row.join('') : '';
     if (text.trim()) out.push(`${times[i]}${text}`);
   }

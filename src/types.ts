@@ -73,12 +73,14 @@ export type MediaSource = {
  *
  * - `lyric`：行级 LRC，必填（兜底）。
  * - `translation`：翻译 LRC，可选。
+ * - `romanization`：音译/罗马音 LRC，可选。
  * - `wordByWord`：逐字歌词，**增强 LRC** 格式（行内带 `<mm:ss.xxx>字`），
  *   可选。宿主解析失败会静默退回行级 `lyric`，所以格式错误不会导致无歌词。
  */
 export type PluginLyric = {
   lyric: string;
   translation?: string;
+  romanization?: string;
   wordByWord?: string;
 };
 

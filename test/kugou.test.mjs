@@ -815,3 +815,52 @@ test('KRC magic 不对时静默退回行级歌词', async () => {
   assert.equal(result.lyric, '[00:12.50]行级');
   assert.equal(result.wordByWord, undefined);
 });
+
+test('[language:] 按 type 区分翻译与音译，不是 language', async () => {
+  const config = loadPlugin(bundledConcept, 'kugou-concept.js');
+  // 实测：同一首歌两个 section 的 language 都是 0，只有 type 不同——
+  // type=1 是翻译、type=0 是音译。按 language 取会两个都拿到同一个。
+  const langJson = JSON.stringify({
+    content: [
+      { type: 1, language: 0, lyricContent: [['中'], ['文'], ['翻'], ['译']] },
+      { type: 0, language: 0, lyricContent: [['zhong'], ['wen'], ['fan'], ['yi']] },
+    ],
+  });
+  const krc = [
+    '﻿[id:$00000000]',
+    '[0,1000]<0,500,0>一<500,500,0>句',
+    '[1000,1000]<0,500,0>二<500,500,0>句',
+    '[2000,1000]<0,500,0>三<500,500,0>句',
+    '[3000,1000]<0,500,0>四<500,500,0>句',
+    `[language:${Buffer.from(langJson, 'utf8').toString('base64')}]`,
+  ].join('\n');
+
+  const ctx = createMockCtx({
+    routes: {
+      'GET https://lyrics.kugou.com/search': () => ({
+        status: 200,
+        body: { candidates: [{ id: 1, accesskey: 'key' }] },
+      }),
+      'GET https://lyrics.kugou.com/download': (req) => ({
+        status: 200,
+        body: {
+          content:
+            req.params?.fmt === 'krc'
+              ? encryptKrc(krc)
+              : Buffer.from('[00:00.00]一句话', 'utf8').toString('base64'),
+        },
+      }),
+    },
+  });
+
+  const result = await config.getLyric(ctx, {
+    track: { id: 'hash', title: 'x', artists: [] },
+  });
+
+  assert.equal(result.translation, '[00:00.000]中\n[00:01.000]文\n[00:02.000]翻\n[00:03.000]译');
+  assert.equal(
+    result.romanization,
+    '[00:00.000]zhong\n[00:01.000]wen\n[00:02.000]fan\n[00:03.000]yi',
+    '音译必须来自 type=0',
+  );
+});
