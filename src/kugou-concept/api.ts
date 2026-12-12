@@ -2053,19 +2053,19 @@ export async function getLyric(
 /** KRC 明文里的行时间戳：`[start_ms,duration_ms]`。 */
 const KRC_LINE_RE = /^\[(\d+),(\d+)\](.*)$/;
 
+/**
+ * 毫秒 → `[mm:ss.xxx]`。
+ *
+ * 只用于**翻译 / 音译**行：KRC 的 `[language:]` 里翻译是纯文本数组、不带
+ * 时间，得借主歌词的行时间戳才能拼成宿主认得的行级 LRC。
+ * 主歌词本身不经过这里——它原样透传，由宿主解析。
+ */
 function msToLrcTime(ms: number): string {
-  return `[${msToWordTime(ms)}]`;
-}
-
-/** 毫秒 → `mm:ss.xxx`（不带括号），用于行内的 `<...>` 逐字标签。 */
-function msToWordTime(ms: number): string {
   const m = Math.floor(ms / 60000).toString().padStart(2, '0');
   const s = Math.floor((ms % 60000) / 1000).toString().padStart(2, '0');
   const millis = Math.floor(ms % 1000).toString().padStart(3, '0');
-  return `${m}:${s}.${millis}`;
+  return `[${m}:${s}.${millis}]`;
 }
-
-
 
 /**
  * 从 KRC 的 `[language:]` 元数据里取翻译或音译。

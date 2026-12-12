@@ -1905,28 +1905,19 @@ export async function getLyric(
 /** KRC 明文里的行时间戳：`[start_ms,duration_ms]`。 */
 const KRC_LINE_RE = /^\[(\d+),(\d+)\](.*)$/;
 
+/**
+ * 毫秒 → `[mm:ss.xxx]`。
+ *
+ * 只用于**翻译 / 音译**行：KRC 的 `[language:]` 里翻译是纯文本数组、不带
+ * 时间，得借主歌词的行时间戳才能拼成宿主认得的行级 LRC。
+ * 主歌词本身不经过这里——它原样透传，由宿主解析。
+ */
 function msToLrcTime(ms: number): string {
-  return `[${msToWordTime(ms)}]`;
-}
-
-/** 毫秒 → `mm:ss.xxx`（不带括号），用于行内的 `<...>` 逐字标签。 */
-function msToWordTime(ms: number): string {
   const m = Math.floor(ms / 60000).toString().padStart(2, '0');
   const s = Math.floor((ms % 60000) / 1000).toString().padStart(2, '0');
   const millis = Math.floor(ms % 1000).toString().padStart(3, '0');
-  return `${m}:${s}.${millis}`;
+  return `[${m}:${s}.${millis}]`;
 }
-
-
-/**
- * 把 KRC 明文转成宿主使用的增强 LRC。
- *
- * KRC：`[12500,4200]<0,300,0>運<300,400,0>命`
- * 增强 LRC：`[00:12.500]<00:12.500>運<00:12.800>命`
- *
- * 字标签里的 offset 是**相对行首**的偏移，必须加上行 start 才是绝对时间。
- * 解析失败返回空串，调用方据此退回行级歌词。
- */
 
 /**
  * 从 KRC 的 `[language:]` 元数据里取翻译或音译。
