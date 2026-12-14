@@ -44,7 +44,6 @@ const plugin: PluginConfig = {
       name: '千千音乐',
       // 实际只确认有 320/128/64 三档 MP3；不声明 flac，避免宿主降档到不存在的音质
       qualities: ['320k', '128k'],
-      idSpace: 'shared',
     },
   ],
   search,

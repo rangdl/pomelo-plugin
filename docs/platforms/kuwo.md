@@ -59,7 +59,6 @@ const plugin: PluginConfig = {
       name: '酷我音乐',
       // playUrl 不带码率参数；anti.s 也只保证 MP3。不要声明 320k/flac。
       qualities: ['128k'],
-      idSpace: 'shared',
     },
   ],
   search,

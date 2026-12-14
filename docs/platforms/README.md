@@ -146,7 +146,7 @@ function credentials(ctx: any): Record<string, any> {
 
 ### 2.5 曲目 identity
 
-- 单平台插件优先 `idSpace: 'shared'`，key 用社区通用短名：`ne`、`qq`、`kg`、`kw`、`qqqm`、`mg`、`bd`、`bili`、`qs`。
+- 单平台插件的 key 用社区通用短名：`ne`、`qq`、`kg`、`kw`、`qqqm`、`mg`、`bd`、`bili`、`qs`。
 - `Track.id` 只放平台原生 id（网易云数字 id、QQ songmid、酷狗 hash、酷我 rid、千千 TSID、咪咕 contentId、波点 musicId、B 站 bvid、汽水 track_id）。
 - 额外字段（album_audio_id、copyrightId、cid、media_mid 等）放 `Track.extra`，`getMediaSource` / `getLyric` 从 `extra` 取。
 

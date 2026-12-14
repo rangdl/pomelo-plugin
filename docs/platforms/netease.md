@@ -49,7 +49,6 @@
       key: 'wy',
       name: '网易云音乐',
       qualities: ['128k', '320k', 'flac', 'flac24bit'],
-      idSpace: 'shared',
     },
   ],
   searchTypes: ['music', 'artist', 'album', 'sheet'],

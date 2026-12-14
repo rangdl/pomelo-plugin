@@ -97,7 +97,6 @@ type Source = {
   key: string;                 // 音源标识，如 'kg'、'kw'；宿主只做字符串相等比较，不内置任何平台映射
   name: string;                // 显示名，由插件自带
   qualities: string[];         // 可用音质，宿主按声明顺序降档
-  idSpace?: 'shared' | 'private';  // 缺省 'private'，见第 9 节
 };
 ```
 
@@ -577,18 +576,17 @@ function ensureReady(ctx) {
 
 ### 8.1 命名空间
 
-- `idSpace: 'shared'`：声明该 key 是公共命名空间。宿主只做**字符串相等比较**：两个插件声明相同字符串且同为 `shared`，它们的 `key:id` 指向同一条记录。宿主不内置、不认识任何平台。
-- `idSpace: 'private'`（缺省）：私域。身份不与任何人合并。
+- 宿主只做**字符串相等比较**：两个插件声明相同 `key`，它们的 `key:id` 指向同一条记录。
+- 宿主不内置、不认识任何平台。插件无需额外声明，声明同一个 key 即为共享。
 
 ### 8.2 身份规则
 
 ```text
-PM shared  源：identity = sourceKey + ':' + id
-PM private 源：identity = pluginId  + ':' + sourceKey + ':' + id
-非 PM 插件  ：identity = pluginId  + ':' + id
+带 sourceKey：identity = sourceKey + ':' + id
+不带 sourceKey：identity = pluginId  + ':' + id
 ```
 
-`pluginId` 不参与 PM shared 源的身份，只是**归属标记**：合并时取谁的数据、播放时优先找谁、兜底时排除谁。
+`pluginId` 不参与带 sourceKey 的来源的身份，只是**归属标记**：合并时取谁的数据、播放时优先找谁、兜底时排除谁。
 宿主模型里对应字段就是 `Track.pluginId`（不是插件契约字段）。
 
 ### 8.3 宿主行为
@@ -597,8 +595,8 @@ PM private 源：identity = pluginId  + ':' + sourceKey + ':' + id
 |---|---|
 | 搜索/聚合 | 按 identity 合并重复条目；字段更全者优先（有封面的赢）；归属取首个返回的启用插件 |
 | 播放队列 | 去重 key = identity；同一首歌不会重复入队 |
-| 收藏 | 存储 key = identity；插件失效后仍可由同 shared key 的其他插件解析播放 |
-| 兜底 | 候选池 = 启用 + 实现 `getMediaSource` + 声明同一 shared key 的插件；private key 不参与跨插件兜底 |
+| 收藏 | 存储 key = identity；插件失效后仍可由同 sourceKey 的其他插件解析播放 |
+| 兜底 | 候选池 = 启用 + 实现 `getMediaSource` + 声明同一 sourceKey 的插件 |
 | 内容接口 | 参数中无 `source`；混合源结果由插件自行组织，逐曲目带 `source` 标记 |
 | UI | 不做“按源筛选”tab；条目上显示来源源名（取首个声明插件给的 `name`） |
 

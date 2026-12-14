@@ -58,7 +58,6 @@ const plugin: PluginConfig = {
       name: 'Bilibili',
       // DASH 匿名音频通常是 AAC-LC 132k 左右；登录不改变编码档位
       qualities: ['128k'],
-      idSpace: 'shared',
     },
   ],
   login: {

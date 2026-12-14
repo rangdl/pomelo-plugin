@@ -60,7 +60,6 @@ const plugin: PluginConfig = {
       name: '咪咕音乐',
       // SQ=无损 FLAC，HQ=320k，PQ=128k；匿名通常只有 PQ，宿主会按顺序降档
       qualities: ['flac', '320k', '128k'],
-      idSpace: 'shared',
     },
   ],
   login: {

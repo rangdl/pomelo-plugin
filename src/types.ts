@@ -123,8 +123,6 @@ export type Source = {
   key: string;
   name: string;
   qualities: string[];
-  /** 缺省 private */
-  idSpace?: 'shared' | 'private';
 };
 
 export type Setting =

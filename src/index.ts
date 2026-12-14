@@ -238,7 +238,6 @@ pm.definePlugin({
       key: 'demo',
       name: '示例音源',
       qualities: ['128k', '320k', 'flac'],
-      idSpace: 'shared',
     },
   ],
   settings: [

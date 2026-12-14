@@ -225,7 +225,6 @@ src/kugou-concept/  已存在
 |---|---|---|---|
 | 插件 id | `pm.source.netease` | `pm.source.qq` | `pm.source.bodian` |
 | source key | `ne` | `qq` | `bd` |
-| idSpace | `shared` | `shared` | `shared` |
 | 曲目 id | 数字 `songId` 字符串 | `songmid` | 数字 `musicId` |
 | 音质 | 四档 | 四档 | 四档（flac24bit 回落 flac） |
 | 登录 | Cookie 导入 | Cookie 导入（扫码待宿主） | 扫码 |

@@ -42,7 +42,6 @@ const plugin: PluginConfig = {
       name: '汽水音乐',
       // 分享页不暴露码率，也不提供档位参数；只声明 128k，避免虚假标注
       qualities: ['128k'],
-      idSpace: 'shared',
     },
   ],
   search,

@@ -110,7 +110,7 @@ PM v1 的真实约束（已核对 `host/index.mjs` 与 `plugin-format.md`）：
 
 ### 4.1 网易云音乐（P1）
 
-插件：`pm.source.netease`，source key `ne`，`idSpace: shared`，曲目 id 为数字 `songId`。
+插件：`pm.source.netease`，source key `ne`，曲目 id 为数字 `songId`。
 
 | 能力 | 方法 / 路径 | 关键参数 |
 |---|---|---|

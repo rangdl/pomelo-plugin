@@ -22,8 +22,7 @@ npm test          # 用 mock ctx 跑声明与基础能力
 
 1. `src/index.ts` 顶部的 `pm.definePlugin({...})`：改 `id` / `name` / `version` / `sources`。
    - `id` 必须是 `pm.` 开头的反向域名形式，发布后不可变。
-   - `sources[].key` 是完全自定义的音源标识；声明 `idSpace: 'shared'` 表示与其它
-     声明同 key 且同为 shared 的插件共享曲目身份。
+   - `sources[].key` 是完全自定义的音源标识；声明同一个 key 的插件共享曲目身份。
 2. 方法签名统一 `(ctx, params)`，返回值按规范：
    - 分页一律 `{ items, hasMore }`；
    - `Track.duration` 单位秒；
@@ -51,8 +50,8 @@ npm run test:netease    # 构建并跑网易云单测
 
 - 三个插件目录结构相同（`index.ts` / `api.ts` / `crypto.ts`），修改其中一个不会影响其余；
   平台相关的 appid、签名盐、RSA 公钥、登录密钥、tracker 分页参数都硬编码在各自实现里。
-- 酷狗两个插件的 source key 都是 `kg`（`idSpace: 'shared'`，曲目 id 用 hash），二者共享曲目身份；
-  网易云用用户指定的 `wy`（同样 `idSpace: 'shared'`）。以下条目描述酷狗实现。
+- 酷狗两个插件的 source key 都是 `kg`（曲目 id 用 hash），二者共享曲目身份；
+  网易云用用户指定的 `wy`。以下条目描述酷狗实现。
 - `crypto.ts`：纯 JS 的 MD5、Base64 解码、签名算法，不依赖宿主或 BigInt。
 - `api.ts`：接口层。搜索/榜单/歌手/专辑/歌单详情/歌词走免签名接口；网关接口使用各自平台的参数与签名盐。
 - 已实现全部 14 个标准能力：搜索（music/sheet/artist/album）、取链、歌词、歌曲详情、评论、榜单、

@@ -41,7 +41,6 @@ pm.definePlugin({
       key: 'kg',
       name: '酷狗音乐',
       qualities: ['128k', '320k', 'flac', 'flac24bit'],
-      idSpace: 'shared',
     },
   ],
   searchTypes: ['music', 'sheet', 'artist', 'album'],

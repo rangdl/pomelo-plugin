@@ -56,7 +56,6 @@ const plugin: PluginConfig = {
       key: 'bd',
       name: '波点音乐',
       qualities: ['flac', '320k', '128k'],
-      idSpace: 'shared',
     },
   ],
   login: {
