@@ -1,6 +1,8 @@
 # QQ 音乐插件实施方案
 
-> 目标：`pm.source.qq`，源 key `qq`。搜索/取链/歌词三条主链路已完整可实施；登录默认采用 **Cookie 表单导入**。宿主已支持 `redirect: 'manual'`，QQ 扫码登录可按 §9 的跳转循环实现，但本方案暂不默认实现。
+> 目标：`pm.source.qq`，源 key `qq`。搜索/取链/歌词/榜单/推荐/专辑/歌单/评论均已可实施，其中**除取链的高音质档位外，其余只读能力全部匿名可用**；登录默认采用 **Cookie 表单导入**。宿主已支持 `redirect: 'manual'`，QQ 扫码登录可按 §9 的跳转循环实现，但本方案暂不默认实现。
+>
+> **2026-12-14 更正**：早先「歌单/专辑/评论要 `g_tk`，不做」的结论已被实测推翻，详见 §12。
 ## 1. 结论与范围
 | 能力 | 是否实现 | 说明 |
 |---|---|---|
@@ -12,8 +14,11 @@
 | 曲目详情 | ✅ | 复用搜索结果字段，不额外发请求 |
 | 榜单 | ✅ | `musicu` `GetDetail` + 逐曲 `get_song_detail` 补 songmid（§10） |
 | 歌单推荐 | ✅ | `PlaylistSquare.GetRecommendFeed`（§11） |
-| 歌单/专辑/歌手 | ❌（v1） | 写操作要 `g_tk`，本期不做 |
-| 评论 | ❌（v1） | 需要 `g_tk`，本期不做 |
+| 专辑详情 | ✅ | `fcg_v8_album_info_cp.fcg`，**匿名可用**，直接返回完整曲目列表（§12.1） |
+| 歌单详情 | ✅ | `fcg_ucc_getcdinfo_byids_cp.fcg`，**匿名可用**，`song_begin`/`song_num` 分页（§12.2） |
+| 评论 | ✅ | `fcg_global_comment_h5.fcg`，**匿名可用**，只读（§12.3） |
+| 歌手详情 / 歌手作品 | ❌（v1） | 老接口 `fcg_v8_singer_track_cp.fcg` 已 **404 废弃**，`musicu` 路线待验证（§12.4） |
+| 写操作（收藏/关注/上传） | ❌（v1） | 确实需要 `g_tk`，本期不做 |
 
 参考来源（4 套独立实现）：
 
@@ -31,6 +36,9 @@ import {
   getMediaSource,
   getLyric,
   getMusicInfo,
+  getAlbumInfo,
+  getMusicSheetInfo,
+  getComment,
   loginStart,
   loginPoll,
   loginRefresh,
@@ -49,6 +57,9 @@ const plugin: PluginConfig = {
     'getMediaSource',
     'getLyric',
     'getMusicInfo',
+    'getAlbumInfo',
+    'getMusicSheetInfo',
+    'getComment',
     'loginStart',
     'loginPoll',
     'loginRefresh',
@@ -61,7 +72,6 @@ const plugin: PluginConfig = {
       key: 'qq',
       name: 'QQ 音乐',
       qualities: ['flac24bit', 'flac', '320k', '128k'],
-      idSpace: 'shared',
     },
   ],
   login: {
@@ -84,6 +94,9 @@ const plugin: PluginConfig = {
   getMediaSource,
   getLyric,
   getMusicInfo,
+  getAlbumInfo,
+  getMusicSheetInfo,
+  getComment,
   loginStart,
   loginPoll,
   loginRefresh,
@@ -854,22 +867,189 @@ export async function getRecommend(ctx: PluginCtx): Promise<RecommendGroup[]> {
 }
 ```
 
-> 推荐位的条目点开时宿主会调 `getMusicSheetInfo`，而 QQ 的歌单详情仍需 `g_tk`（见 §12），因此 v1 的推荐位**只展示、不可展开**。若要可展开，需要先补齐歌单详情。
+> 推荐位的条目点开时宿主会调 `getMusicSheetInfo`。歌单详情**匿名可用**（见 §12.2），因此推荐位可以正常展开，不需要额外登录态。
 
 ## 12. 其他能力
 
+> **更正（2026-12-14 实测）**：早先本文把「歌单/专辑/评论」统一判为「要 `g_tk`，不做」，这是**错的**。实测这三类**只读**接口匿名（`uin=0`、仅带 `g_tk=5381` 这个固定常量）都能返回 `code:0` 的完整数据。真正需要登录态 `g_tk` 的是**写操作**（收藏、关注、上传）。
+>
+> 另外，`g_tk=5381` 是 QQ 网页端匿名访问时使用的**固定值**（对空 skey 做 `hash33` 的结果），不是用户凭证，直接写死即可。
+
 | 能力 | 结论 | 依据 |
 |---|---|---|
-| 歌单详情 | ❌ v1 不做 | `c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg` 匿名可取公开歌单，但分页字段不稳定；v1 先不做 |
-| 歌单 / 专辑搜索 | ❌ v1 不做 | 搜索接口支持 `t=2/8`，但返回结构与 `data.song.list` 不同，需要另写一套映射 |
-| 专辑详情 | ❌ v1 不做 | 需要 `albummid` + 另一套 fcgi 接口，字段与搜索不共用 |
-| 歌手详情 / 歌手作品 | ❌ v1 不做 | `singer` 搜索可用，但歌手作品分页依赖 `singermid` + 多接口 |
-| 榜单 | ✅ 见 §10 | `musicu` 的 `musicToplist.ToplistInfoServer.GetDetail`，匿名可用，不需要 `g_tk` |
-| 歌单推荐 | ✅ 见 §11 | `music.playlist.PlaylistSquare.GetRecommendFeed`，匿名可用 |
-| 评论 | ❌ v1 不做 | 写操作与读取都要 `g_tk`，本期不做 |
-| 导入（歌单/曲目） | ❌ v1 不做 | 依赖歌单详情 |
+| 专辑详情 | ✅ 可实现 | `fcg_v8_album_info_cp.fcg`，匿名返回完整曲目（§12.1） |
+| 歌单详情 | ✅ 可实现 | `fcg_ucc_getcdinfo_byids_cp.fcg`，匿名 + 分页（§12.2） |
+| 评论（只读） | ✅ 可实现 | `fcg_global_comment_h5.fcg`，匿名可用（§12.3） |
+| 歌手详情 / 作品 | ❌ v1 不做 | 老接口已 404；`musicu` 路线未验证（§12.4） |
+| 歌单 / 专辑搜索 | ❌ v1 不做 | 搜索接口 `t=2/8` 返回结构与 `data.song.list` 不同，需另写映射 |
+| 写操作 | ❌ v1 不做 | 收藏/关注/上传确实需要登录态 `g_tk` |
+| 导入（歌单/曲目） | ✅ 依赖 §12.2 | 歌单详情可用后，导入只是把曲目批量入队 |
 
-> 榜单与歌单推荐走 `musicu`，与取链共用同一套请求封装，**不需要 `g_tk`**（早先判断有误，已按实际请求更正）。歌单/专辑详情、评论仍需 `g_tk` 或额外签名，统一放到后续版本。
+> 榜单与歌单推荐走 `musicu`，与取链共用同一套请求封装，**不需要 `g_tk`**。
+
+### 12.1 专辑详情
+
+```text
+GET https://c.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg
+  ?albummid=<albummid>&format=json&g_tk=5381
+Referer: https://y.qq.com/
+```
+
+响应 `data` 里直接带完整曲目列表，**不需要再逐首补 songmid**（这点和榜单不同，榜单 §10 要补）：
+
+| 字段 | 含义 |
+|---|---|
+| `data.name` | 专辑名 |
+| `data.aDate` | 发行日期，`YYYY-MM-DD` |
+| `data.company` | 唱片公司 |
+| `data.total_song_num` | 曲目总数 |
+| `data.list[]` | 曲目数组 |
+| `data.list[].songmid` | **songmid**，取链直接用 |
+| `data.list[].songname` | 歌名 |
+| `data.list[].interval` | 时长（秒） |
+| `data.list[].media_mid` | 实测为 `null`，取链时要回落到 `songmid` |
+
+注意 `data.list[].media_mid` 在专辑接口里**实测返回 `null`**，而 `filename` 拼接用的是 `media_mid`。按 §16 的风险条目，取链必须「`media_mid` 缺失时回落 `songmid`」，否则专辑来的曲目会全部拼错 filename。
+
+```ts
+export async function getAlbumInfo(
+  ctx: PluginCtx,
+  params: { album: { id: string } },
+): Promise<AlbumInfo> {
+  const albummid = params.album.id;
+  const res = await ctx.http.get<AnyRecord>(
+    'https://c.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg',
+    {
+      params: { albummid, format: 'json', g_tk: 5381 },
+      headers: { Referer: 'https://y.qq.com/' },
+      timeout: 15000,
+    },
+  );
+  const data = res.data?.data;
+  if (res.status !== 200 || !data) throw ctx.error('NOT_FOUND', 'QQ 专辑不存在');
+  const tracks: Track[] = (data.list || []).map((item: AnyRecord) => ({
+    id: String(item.songmid),
+    sourceKey: 'qq',
+    title: String(item.songname || '未知曲目'),
+    artists: (item.singer || []).map((s: AnyRecord) => String(s.name)),
+    album: String(data.name || ''),
+    duration: Number(item.interval || 0) * 1000,
+    cover: `https://y.gtimg.cn/music/photo_new/T002R300x300M000${albummid}.jpg`,
+    extra: { mediaMid: item.media_mid || item.songmid, albumMid: albummid },
+  }));
+  return {
+    id: albummid,
+    title: String(data.name || ''),
+    cover: `https://y.gtimg.cn/music/photo_new/T002R300x300M000${albummid}.jpg`,
+    description: data.company || undefined,
+    publishDate: data.aDate || undefined,
+    tracks,
+  };
+}
+```
+
+### 12.2 歌单详情
+
+```text
+GET https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg
+  ?type=1&json=1&utf8=1&onlysong=0&new_format=1
+  &disstid=<歌单id>&format=json&g_tk=5381
+  &song_begin=<偏移>&song_num=<每页条数>
+Referer: https://y.qq.com/
+```
+
+**坑：字段命名与专辑接口完全不同。** 歌单里的曲目用 `mid` 而不是 `songmid`，用 `name` 而不是 `songname`：
+
+| 字段 | 含义 |
+|---|---|
+| `cdlist[0].dissname` | 歌单名 |
+| `cdlist[0].logo` | 封面 |
+| `cdlist[0].nick` | 创建者昵称 |
+| `cdlist[0].total_song_num` | 曲目总数 |
+| `cdlist[0].songlist[]` | 曲目数组（分页生效） |
+| `cdlist[0].songlist[].mid` | **songmid**（不是 `songmid`） |
+| `cdlist[0].songlist[].name` | 歌名（不是 `songname`） |
+| `cdlist[0].songlist[].singer[]` | `{ id, mid, name }` |
+| `cdlist[0].songlist[].album` | `{ id, mid, name }` 对象，不是字符串 |
+| `cdlist[0].songlist[].interval` | 时长（秒） |
+
+分页实测有效：`song_begin=0` 与 `song_begin=30` 返回不同的 10 条。`total_song_num` 给总数，据此判断 `hasMore`。
+
+```ts
+export async function getMusicSheetInfo(
+  ctx: PluginCtx,
+  params: { sheet: { id: string }; page?: number },
+): Promise<SheetInfo> {
+  const disstid = params.sheet.id;
+  const page = Math.max(1, Number(params.page || 1));
+  const pageSize = 30;
+  const res = await ctx.http.get<AnyRecord>(
+    'https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg',
+    {
+      params: {
+        type: 1, json: 1, utf8: 1, onlysong: 0, new_format: 1,
+        disstid, format: 'json', g_tk: 5381,
+        song_begin: (page - 1) * pageSize, song_num: pageSize,
+      },
+      headers: { Referer: 'https://y.qq.com/' },
+      timeout: 15000,
+    },
+  );
+  const cd = res.data?.cdlist?.[0];
+  if (res.status !== 200 || !cd) throw ctx.error('NOT_FOUND', 'QQ 歌单不存在');
+  const tracks: Track[] = (cd.songlist || []).map((item: AnyRecord) => ({
+    id: String(item.mid),                       // 注意：是 mid，不是 songmid
+    sourceKey: 'qq',
+    title: String(item.name || '未知曲目'),      // 注意：是 name，不是 songname
+    artists: (item.singer || []).map((s: AnyRecord) => String(s.name)),
+    album: String(item.album?.name || ''),
+    duration: Number(item.interval || 0) * 1000,
+    cover: `https://y.gtimg.cn/music/photo_new/T002R300x300M000${item.album?.mid || ''}.jpg`,
+    extra: { mediaMid: item.mid, albumMid: item.album?.mid },
+  }));
+  const total = Number(cd.total_song_num || 0);
+  return {
+    id: disstid,
+    title: String(cd.dissname || ''),
+    cover: cd.logo || undefined,
+    creator: cd.nick || undefined,
+    tracks,
+    hasMore: page * pageSize < total,
+  };
+}
+```
+
+### 12.3 评论（只读）
+
+```text
+GET https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg
+  ?g_tk=5381&loginUin=0&hostUin=0&format=json
+  &inCharset=utf8&outCharset=utf-8&notice=0
+  &platform=yqq.json&needNewCode=0
+  &cid=205360772&reqtype=2&biztype=1
+  &topid=<songmid>&cmd=6&needmusiccrit=0
+  &pagenum=<页号，0 基>&pagesize=<每页条数>
+Referer: https://y.qq.com/
+```
+
+响应 `comment.commentlist[]`，`comment.commenttotal` 给总数。实测 `topid` 传 songmid 可用（如 `97773` 返回 4000 条）。**`pagenum` 是 0 基。**
+
+| 字段 | 含义 |
+|---|---|
+| `comment.commenttotal` | 评论总数 |
+| `comment.commentlist[].rootcommentcontent` | 正文 |
+| `comment.commentlist[].nick` | 昵称 |
+| `comment.commentlist[].praisenum` | 点赞数 |
+| `comment.commentlist[].time` | 时间戳（秒） |
+
+> 曲目无评论时返回 `code:0` 且 `commenttotal:0`，属正常情况，不要当错误。
+
+### 12.4 歌手：v1 不做
+
+老接口 `fcg_v8_singer_track_cp.fcg`（`singermid` + `begin`/`num`）实测**已返回 404**，无论参数怎么补都拿不到数据。Coda / MyGo 里仍在用这个接口的代码已经过时。
+
+若后续要做歌手，只能走 `musicu` 的 `music.SingerInfoServer` / `music.SingerSongList` 模块，**尚未实测验证**，不在 v1 范围。`singer` 搜索（`client_search_cp` 的 `t=1`）本身仍可用，只是拿不到作品列表。
+
 
 ## 13. 音质映射
 
@@ -903,9 +1083,17 @@ export async function getRecommend(ctx: PluginCtx): Promise<RecommendGroup[]> {
 6. 清空 `qm_keyst` 后调 `loginRefresh`，返回 `expired`。
 7. `getTopListDetail('26', 1)` 返回 30 条，首条 `id` 是 14 位 songmid，且 `extra.mediaMid` 非空。
 8. `getRecommend()` 返回 1 组 12 个歌单，每个都有 `id`、`title`、`cover`。
+9. `getAlbumInfo('000MkMni19ClKG')` 匿名返回 `data.list` 非空（实测 11 首），首条 `songmid` 长度 14；`media_mid` 为 `null`，`extra.mediaMid` 必须已回落成 `songmid`。
+10. `getMusicSheetInfo('7011264340', 1)` 匿名返回 `code:0`，`songlist[0].mid` 非空（**不是** `songmid` 字段），`songlist[0].name` 非空（**不是** `songname`）。
+11. 同一歌单请求 `page=1` 与 `page=2`，首条 `id` 不同，`hasMore` 在 `page * 30 < total_song_num` 时为 `true`。
+12. 评论接口 `topid=97773` 匿名返回 `code:0`、`commenttotal > 0`；`topid` 传一首无评论的歌时 `commenttotal` 为 `0`，不抛错。
+13. `fcg_v8_singer_track_cp.fcg` 返回 404，确认该接口已废弃，代码里不应再出现。
 
 ## 16. 风险
-- `media_mid` 不是 `songmid` 时，filename 拼错会直接 `purl` 为空；必须优先用搜索结果里的 `media_mid`。
+- `media_mid` 不是 `songmid` 时，filename 拼错会直接 `purl` 为空；必须优先用搜索结果里的 `media_mid`。**专辑详情接口实测 `media_mid` 返回 `null`**，必须回落到 `songmid`，否则整张专辑的曲目都取不到链。
+- **歌单详情与专辑详情的曲目字段命名不一致**：歌单用 `mid`/`name`，专辑用 `songmid`/`songname`，`album` 一个是对象一个是字符串。两套映射不能共用，写错会静默拿到 `undefined`。
+- `g_tk=5381` 是匿名固定值，不是用户凭证；不要把它当成登录态传 `uin`。一旦传了非零 `uin` 但 `skey` 不匹配，接口会返回空数据而不是报错。
 - QQ 对匿名 vkey 有频控，连续取链失败时不要无限重试；`UPSTREAM_ERROR` 的 `retryable` 交给宿主兜底链。
 - Cookie 导入的 `uin` 若是微信登录，Cookie 里可能是 `wxuin`；表单允许用户填 `wxuin`，同时 `loginType` 选 1。
 - 版权曲目即使登录也可能 `purl` 为空，这是平台限制，不是插件 bug。
+- 老接口（`fcg_v8_singer_track_cp.fcg`）会在没有任何公告的情况下返回 404。参考项目里仍在使用它的代码已经过时，照抄会直接踩空。

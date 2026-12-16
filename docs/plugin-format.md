@@ -19,7 +19,7 @@ Pomelo 插件格式 v1（下称 PM）是 Pomelo 自有的单文件插件格式�
 
 - zip 包、图标文件、assets 资源文件、多语言文件。
 - 网络域名白名单等权限模型（`ctx.http` 不限制目标域）。
-- `secret` 设置项的加密存储（仍以明文存 `plugins.json`，UI 掩码显示）。
+- `secret` 设置项的加密存储（仍以明文存 `library.sqlite` 的 `plugins` 表，UI 掩码显示）。
 - 签名与插件市场。
 
 ## 2. 交付与文件格式
@@ -27,7 +27,7 @@ Pomelo 插件格式 v1（下称 PM）是 Pomelo 自有的单文件插件格式�
 - 产物：单个普通脚本文件（建议 `dist/plugin.js`），UTF-8，≤ 5MB。
 - 必须是**纯脚本**，不是 ES 模块：不允许 `import` / `export` / `import()`。
 - 不允许顶层 `await`。
-- 文件内唯一入口是一次顶层同步调用 `pm.definePlugin(config)`；不允许 `module.exports`。
+- 文件内唯一入口是一次顶层同步调用 `pm.definePlugin(config)`；不允许 `module.exports`（两者同时出现时仍按 PM 处理并记 warning，见 4.4）。
 
 ## 3. 入口与全局命名空间 pm
 
@@ -83,7 +83,7 @@ pm.definePlugin({
 | `permissions` | string[] | 否 | 向宿主索要的资源，只允许 `network` / `cache` / `storage` / `auth`，见 4.3 |
 | `capabilities` | string[] | 是 | 向宿主提供的功能分组，只允许 13 个分组（`search` / `playback` / `lyric` / `trackInfo` / `comment` / `toplist` / `sheet` / `recommend` / `artist` / `album` / `import` / `login` / `report`），见 4.3 |
 | `login` | object | 否 | 登录方式声明，见 6.1 |
-| `searchTypes` | string[] | 否 | `music` / `sheet` / `artist` / `album`，缺省全部 |
+| `searchTypes` | string[] | 否 | `music` / `sheet` / `artist` / `album` / `lyric`，缺省全部 |
 | `defaultSearchType` | string | 否 | 默认搜索 tab，缺省 `music` |
 | `sources` | Source[] | 是 | 音源声明，见下 |
 | `settings` | Setting[] | 否 | 设置表单 schema，见下 |
@@ -176,7 +176,8 @@ type Setting =
 ctx = {
   settings: { /* 已校验转型的设置值 */ },
   auth: { /* 宿主托管的登录凭证；未登录为 null，结构由 loginStart 返回 */ } | null,
-  host: { version: '0.1.16', platform: 'windows' },
+  // platform 目前固定为 'android'（与 MusicFree 一致，插件普遍按它分支）
+  host: { version: '0.1.16', platform: 'android' },
   sourceKey: 'kw',        // 取链/歌词调用时为当前曲目音源；内容方法为 undefined
 
   http: {
@@ -221,11 +222,11 @@ ctx = {
 
 约定：
 
-- `http` 只允许 http/https；默认超时 20s；单响应上限 5MB；自动带宿主 UA。所有请求统一返回 `{ status, headers, data }`，**只要收到 HTTP 响应就 resolve，不按状态码抛错**（4xx/5xx 由插件自己判断）。`headers` 键统一小写，同名头以逗号合并；`set-cookie` 例外，值是 `string[]`，每个元素是原始完整 Cookie（合并会破坏 `Expires` 里的逗号）。`data` 的形态由 `opts.responseType` 决定：`json`（默认，空响应体返回 `null`，非法 JSON 抛 `PARSE_ERROR`）、`text`、`base64`（二进制响应以 base64 返回）。对象 body 默认序列化为 JSON，`opts.form` 为 true 时编码为 `x-www-form-urlencoded`。`opts.redirect` 默认 `follow`；设为 `manual` 时不跟随重定向，3xx 作为正常响应返回（`headers.location` 可用）。真正拿不到响应（DNS/连接失败、超时、超 5MB）才抛 `UPSTREAM_ERROR`；`follow` 模式只暴露最终响应头，中间跳的 `Set-Cookie` 看不到，需要抓重定向 Cookie 时用 `manual` 逐跳处理。
+- `http` 只允许 http/https；默认超时 20s；单响应上限 5MB（文本按 UTF-8 字节计，二进制同样限制）；自动带宿主 UA。所有请求统一返回 `{ status, headers, data }`，**只要收到 HTTP 响应就 resolve，不按状态码抛错**（4xx/5xx 由插件自己判断）。`headers` 键统一小写，同名头以逗号合并；`set-cookie` 例外，值是 `string[]`，每个元素是原始完整 Cookie（合并会破坏 `Expires` 里的逗号）。`data` 的形态由 `opts.responseType` 决定：`json`（默认，空响应体返回 `null`，非法 JSON 抛 `PARSE_ERROR`）、`text`、`base64`（二进制响应以 base64 返回）。对象 body 默认序列化为 JSON，`opts.form` 为 true 时编码为 `x-www-form-urlencoded`。`opts.redirect` 默认 `follow`；设为 `manual` 时不跟随重定向，3xx 作为正常响应返回（`headers.location` 可用）。真正拿不到响应（DNS/连接失败、超时、超 5MB）才抛 `UPSTREAM_ERROR`；`follow` 模式只暴露最终响应头，中间跳的 `Set-Cookie` 看不到，需要抓重定向 Cookie 时用 `manual` 逐跳处理。
 - `crypto` 由宿主 Dart 侧统一实现（`crypto` + `pointycastle`），插件不要自带加解密算法；全部为同步调用。
 - `auth` 由宿主托管：登录成功后宿主保存 `loginStart` 返回的 `credentials` 与 `profile`，插件只读，不写入 `settings`；`loginLogout` 时清空。
 - `cache` 的 key 由宿主自动加 `插件id + sourceKey` 前缀；key ≤ 128 字符；value 必须 JSON 可序列化（禁止 BigInt、函数、循环引用）。运行时回收（闲置 10 分钟）即失效，不跨重启。
-- `storage` 是**持久化**存储，按插件 id 隔离，跨重启与插件升级保留；与 `cache` 的区别是写入即落盘。key 为 1..128 字符且不能含控制字符；value 必须 JSON 可序列化。限制：单值 ≤ 256KB、单插件总量 ≤ 1MB、键数 ≤ 512，超限抛 `STORAGE_ERROR`。全部为同步调用。明文存储，不要放密码类敏感信息（登录凭证走 `ctx.auth`）。插件卸载时宿主删除对应文件；**不纳入备份**。
+- `storage` 是**持久化**存储，按插件 id 隔离，跨重启与插件升级保留；与 `cache` 的区别是写入即落盘。key 为 1..128 字符且不能含控制字符；value 必须 JSON 可序列化。限制：单值 ≤ 256KB、单插件总量 ≤ 1MB、键数 ≤ 512，超限抛 `STORAGE_ERROR`。全部为同步调用。明文存储，不要放密码类敏感信息（登录凭证走 `ctx.auth`）。插件卸载时宿主删除对应文件；**随 `plugins` 范围一起备份**（备份包内为 `plugin-storage/<插件id>.json`），恢复时只覆盖包内出现的文件。
 - `log` 输出桥接到宿主日志文件，自动带插件 id 前缀。
 - `params`、返回值、`Track.extra` 只允许 JSON 可序列化类型。
 
@@ -559,7 +560,7 @@ function ensureReady(ctx) {
 ```
 
 - 脚本会被执行多次：安装探测一次、每次新建运行时一次。任何“只应发生一次”的副作用不得放顶层。
-- 运行时闲置 10 分钟被宿主回收；`ctx.cache`、顶层变量随实例销毁，`ctx.storage` 不受影响。
+- 运行时闲置 10 分钟被宿主回收（当前选中的搜索插件常驻）；`ctx.cache`、顶层变量随实例销毁，`ctx.storage` 不受影响。
 - 宿主对插件方法的调用串行化；超时直接 kill 该 worker，不影响 UI。
 
 ### 每方法默认超时
@@ -570,7 +571,8 @@ function ensureReady(ctx) {
 | `reportPlay` | 10s（失败静默） |
 | `getMediaSource` / `getTopListDetail` / `getRecommendSheetsByTag` / `getArtistWorks` / `getAlbumInfo` / `importMusicSheet` / `importMusicItem` | 45s |
 | `getMusicSheetInfo` | 60s |
-| 安装 probe / 首次加载 | 10s |
+| 安装 probe | 10s |
+| 运行时加载 / 首次加载 | 20s |
 
 ## 8. 音源命名空间与曲目身份
 
@@ -604,8 +606,8 @@ function ensureReady(ctx) {
 
 1. 同 key 一方 shared 一方 private → 各算各的，互不干扰。
 2. 插件声明 shared 但塞私域 ID（说谎）→ 兜底时 `NOT_FOUND`，继续下一候选，不会错播。
-3. 不做基于标题/歌手/时长的模糊合并（现场版、Remix 会误合并，风险大于收益）。
-4. 合并只发生在同一次聚合返回内；持久层（队列/收藏）用 identity 去重即可。
+3. 搜索/聚合阶段不做基于标题/歌手/时长的模糊合并（现场版、Remix 会误合并）；用户产生持久化意图（收藏/入队/播放）时，宿主媒体库会按「精确 → 版本否决 → 规则 → 打分」做实体合并（见主仓 `docs/local-library-plan.md`）。
+4. 合并只发生在同一次聚合返回内；持久层（队列/收藏）用 identity 关联媒体库实体。
 
 ## 9. 安装、探测与更新
 
